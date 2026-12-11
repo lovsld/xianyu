@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Japan Card Delivery · 日本卡片照片交付</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f5f6f8;color:#1f2430}
+header{background:#1f2430;color:#fff;padding:12px 18px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+header b{font-size:17px}nav button{background:none;border:0;color:#c9cedb;padding:7px 12px;border-radius:8px;cursor:pointer;font-size:15px}
+nav button.on{background:#fff;color:#1f2430;font-weight:600}
+main{max-width:1080px;margin:0 auto;padding:18px}
+.card{background:#fff;border-radius:12px;padding:16px;margin-bottom:14px;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.stat{font-size:30px;font-weight:700}.muted{color:#7a8194;font-size:13px}
+input,select,textarea{width:100%;padding:9px;border:1px solid #d5d9e2;border-radius:8px;margin:4px 0 10px;font-size:15px;background:#fff}
+label{font-size:13px;color:#555c6e}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:640px){.row{grid-template-columns:1fr}}
+button.btn{background:#2f6fed;color:#fff;border:0;padding:9px 16px;border-radius:8px;cursor:pointer;font-size:15px;margin:2px 4px 2px 0}
+button.ghost{background:#eef1f6;color:#1f2430}button.danger{background:#e5484d}button:disabled{opacity:.45;cursor:not-allowed}
+table{width:100%;border-collapse:collapse}td,th{padding:9px 6px;border-bottom:1px solid #eceef3;text-align:left;font-size:14px}
+.tag{display:inline-block;padding:2px 9px;border-radius:99px;background:#eef1f6;font-size:12px}
+.tag.ok{background:#e2f5e6}.tag.warn{background:#fdecec}.tag.blue{background:#e3ecfd}
+.imgs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
+.imgs figure{margin:0}.imgs img{width:100%;height:150px;object-fit:cover;border-radius:10px;background:#eee;cursor:zoom-in}
+.imgs figcaption{font-size:12px;color:#555c6e;margin-top:4px}
+#toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:#1f2430;color:#fff;padding:11px 20px;border-radius:10px;display:none;max-width:90vw;z-index:9}
+h2{margin:4px 0 12px}h3{margin:14px 0 8px}.check{font-size:15px;line-height:1.9}
+</style></head><body>
+<header><b>Japan Card Delivery</b><nav id="nav"></nav></header>
+<main id="main"></main><div id="toast"></div>
+<script>
+const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const STATUS={pending:'待处理',ready:'待交付',generated:'已生成交付包',sent:'已发送',completed:'已完成',cancelled:'取消',refunding:'退款处理中',refunded:'退款完成',exception:'交付异常',available:'可售',sold:'已售',paused:'暂停展示',archived:'归档'};
+const ITYPE={front:'正面',back:'背面',detail:'细节',other:'其他',receipt:'日本购买小票'};
+let view='home', curProduct=null, curOrder=null, debT;
+function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3200)}
+async function api(path,opt={}){const r=await fetch(path,opt);const j=await r.json().catch(()=>({}));if(!j.success)throw new Error(j.message||'请求失败');return j}
+const post=(p,b)=>api(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});
+const put=(p,b)=>api(p,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});
+const NAV=[['home','首页'],['products','商品管理'],['orders','订单管理'],['delivery','交付中心'],['ai','AI 客服'],['faq','FAQ'],['settings','系统设置']];
+function renderNav(){$('#nav').innerHTML=NAV.map(([k,n])=>`<button class="${view===k?'on':''}" onclick="go('${k}')">${n}</button>`).join('')}
+function go(v){view=v;renderNav();({home:vHome,products:vProducts,orders:vOrders,delivery:vDelivery,ai:vAI,faq:vFAQ,settings:vSettings}[v])()}
+const tag=s=>`<span class="tag ${['completed','sent','available'].includes(s)?'ok':['exception','cancelled','refunding'].includes(s)?'warn':'blue'}">${STATUS[s]||s}</span>`;
+const imgGrid=(imgs,editable)=>`<div class="imgs">${imgs.map(i=>`<figure><img src="/api/images/${i.id}/file" onclick="window.open(this.src)"><figcaption>${ITYPE[i.image_type]} · ${esc(i.file_name)}<br>${editable?`<button class="btn ghost" onclick="moveImg('${i.id}','up')">↑</button><button class="btn ghost" onclick="moveImg('${i.id}','down')">↓</button><button class="btn danger" onclick="delImg('${i.id}')">删除</button>`:''}</figcaption></figure>`).join('')||'<span class="muted">暂无照片</span>'}</div>`;
+
+async function vHome(){const d=(await api('/api/dashboard')).data;
+ $('#main').innerHTML=`<div class="grid">${[['今日订单',d.today_orders],['待处理',d.pending],['待发送',d.ready],['已完成',d.completed],['商品总数',d.products]].map(([n,v])=>`<div class="card"><div class="muted">${n}</div><div class="stat">${v}</div></div>`).join('')}</div>
+ <div class="card"><button class="btn" onclick="curProduct=null;go('products')">＋ 新增商品</button><button class="btn" onclick="go('orders')">＋ 新增订单</button><button class="btn ghost" onclick="go('ai')">AI 客服</button></div>
+ <div class="card"><h2>最近订单</h2><table><tr><th>订单编号</th><th>商品</th><th>创建时间</th><th>状态</th><th></th></tr>
+ ${d.recent_orders.map(o=>`<tr><td>${esc(o.xianyu_order_no)}</td><td>${esc(o.product_name_snapshot)}</td><td>${esc((o.created_at||'').slice(0,16).replace('T',' '))}</td><td>${tag(o.status)}</td><td><button class="btn ghost" onclick="openDelivery('${o.id}')">交付</button></td></tr>`).join('')||'<tr><td colspan=5 class="muted">暂无订单</td></tr>'}</table></div>`}
+
+async function vProducts(){const q=$('#pq')?.value||'',cat=$('#pcat')?.value||'',st=$('#pst')?.value||'';
+ const list=(await api(`/api/products?q=${encodeURIComponent(q)}&category=${encodeURIComponent(cat)}&status=${st}`)).data;
+ $('#main').innerHTML=`<div class="card"><h2>${curProduct?'编辑商品':'新增商品'}</h2>
+ <div class="row"><div><label>商品名称 *</label><input id="p_name"></div><div><label>商品编号/SKU *（唯一）</label><input id="p_sku"></div></div>
+ <div class="row"><div><label>分类 *</label><select id="p_cat">${['宝可梦','游戏王','明星卡','球星卡','其他'].map(x=>`<option>${x}</option>`).join('')}</select></div>
+ <div><label>状态</label><select id="p_status">${['available','sold','paused','archived'].map(x=>`<option value="${x}">${STATUS[x]}</option>`).join('')}</select></div></div>
+ <label>商品描述（可对买家公开）</label><textarea id="p_desc" rows="2"></textarea>
+ <div class="row"><div><label>日本购买价格（日元，内部）</label><input id="p_price" type="number"></div><div><label>购买日期</label><input id="p_date" type="date"></div></div>
+ <div class="row"><div><label>购买地点（内部）</label><input id="p_loc"></div><div><label>公开备注（AI 客服可用）</label><input id="p_pub"></div></div>
+ <label>内部备注（绝不发给买家）</label><input id="p_note">
+ <button class="btn" onclick="saveProduct()">${curProduct?'保存修改':'创建商品'}</button>
+ ${curProduct?`<button class="btn ghost" onclick="curProduct=null;vProducts()">取消编辑</button><button class="btn ghost" onclick="newOrderFor('${esc(curProduct.sku)}')">为此商品新增订单</button><button class="btn danger" onclick="delProduct()">删除商品</button>
+ <h3>照片（正面/背面/细节/小票分开上传，可多选，单张≤15MB）</h3>
+ <div class="row"><div><label>照片类型</label><select id="img_type">${Object.entries(ITYPE).map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select></div>
+ <div><label>选择图片</label><input id="img_files" type="file" accept=".jpg,.jpeg,.png,.webp" multiple></div></div>
+ <button class="btn" onclick="uploadImgs()">上传照片</button>
+ <h3>卡片照片</h3>${imgGrid(curProduct.images.filter(i=>i.image_type!=='receipt'),true)}
+ <h3>日本购买小票</h3>${imgGrid(curProduct.images.filter(i=>i.image_type==='receipt'),true)}`:''}</div>
+ <div class="card"><h2>商品列表</h2><div class="row"><input id="pq" placeholder="搜索名称 / SKU" value="${esc(q)}" oninput="clearTimeout(debT);debT=setTimeout(vProducts,350)">
+ <div class="row"><select id="pcat" onchange="vProducts()"><option value="">全部分类</option>${['宝可梦','游戏王','明星卡','球星卡','其他'].map(x=>`<option ${x===cat?'selected':''}>${x}</option>`).join('')}</select>
+ <select id="pst" onchange="vProducts()"><option value="">全部状态</option>${['available','sold','paused','archived'].map(x=>`<option value="${x}" ${x===st?'selected':''}>${STATUS[x]}</option>`).join('')}</select></div></div>
+ <table><tr><th>SKU</th><th>名称</th><th>分类</th><th>照片</th><th>小票</th><th>状态</th><th></th></tr>
+ ${list.map(p=>`<tr><td>${esc(p.sku)}</td><td>${esc(p.name)}</td><td>${esc(p.category)}</td><td>${p.images.filter(i=>i.image_type!=='receipt').length} 张</td>
+ <td>${p.images.some(i=>i.image_type==='receipt')?'✓':'<span class="tag warn">缺小票</span>'}</td><td>${tag(p.status)}</td>
+ <td><button class="btn ghost" onclick="editProduct('${p.id}')">查看/编辑</button></td></tr>`).join('')}</table></div>`;
+ if(curProduct){const p=curProduct;p_name.value=p.name;p_sku.value=p.sku;p_cat.value=p.category;p_status.value=p.status;
+  p_desc.value=p.description||'';p_price.value=p.purchase_price??'';p_date.value=p.purchase_date||'';p_loc.value=p.purchase_location||'';p_pub.value=p.public_note||'';p_note.value=p.internal_note||''}}
+async function saveProduct(){const b={name:p_name.value,sku:p_sku.value,category:p_cat.value,status:p_status.value,description:p_desc.value,purchase_price:p_price.value?+p_price.value:null,purchase_date:p_date.value||null,purchase_location:p_loc.value,public_note:p_pub.value,internal_note:p_note.value};
+ try{const r=curProduct?await put('/api/products/'+curProduct.id,b):await post('/api/products',b);curProduct=r.data;toast(r.message+'，现在可以上传照片');vProducts()}catch(e){toast(e.message)}}
+async function editProduct(id){curProduct=(await api('/api/products/'+id)).data;view='products';renderNav();vProducts();window.scrollTo(0,0)}
+async function delProduct(){if(!confirm('确定删除该商品？已有订单的商品只能归档。'))return;
+ try{await api('/api/products/'+curProduct.id,{method:'DELETE'});curProduct=null;toast('已删除');vProducts()}catch(e){toast(e.message)}}
+async function uploadImgs(){const f=img_files.files;if(!f.length)return toast('请先选择图片');
+ const fd=new FormData();fd.append('image_type',img_type.value);[...f].forEach(x=>fd.append('files',x));
+ try{const r=await api(`/api/products/${curProduct.id}/images`,{method:'POST',body:fd});curProduct=r.data;toast(r.message);vProducts()}catch(e){toast(e.message)}}
+async function delImg(id){if(!confirm('删除这张照片？'))return;await api('/api/images/'+id,{method:'DELETE'});curProduct=(await api('/api/products/'+curProduct.id)).data;vProducts()}
+async function moveImg(id,dir){curProduct=(await post(`/api/images/${id}/move`,{direction:dir})).data;vProducts()}
+
+function newOrderFor(sku){go('orders');setTimeout(()=>{o_sku.value=sku;lookupSku()},80)}
+async function vOrders(){const q=$('#oq')?.value||'',st=$('#ost')?.value||'';
+ const list=(await api(`/api/orders?q=${encodeURIComponent(q)}&status=${st}`)).data;
+ $('#main').innerHTML=`<div class="card"><h2>登记闲鱼订单</h2>
+ <div class="row"><div><label>闲鱼订单号 *</label><input id="o_no"></div><div><label>商品 SKU *</label><input id="o_sku" oninput="lookupSku()"></div></div>
+ <div id="o_preview" class="muted">输入 SKU 后自动显示商品与照片，请核对是否匹配。</div>
+ <div class="row"><div><label>买家备注/昵称</label><input id="o_buyer"></div><div><label>订单金额（可选）</label><input id="o_amt" type="number"></div></div>
+ <label>内部备注</label><input id="o_note"><button class="btn" onclick="saveOrder()">保存订单</button></div>
+ <div class="card"><h2>订单列表</h2><div class="row"><input id="oq" placeholder="搜索订单号 / 商品 / SKU" value="${esc(q)}" oninput="clearTimeout(debT);debT=setTimeout(vOrders,350)">
+ <select id="ost" onchange="vOrders()"><option value="">全部状态</option>${['pending','ready','generated','sent','completed','cancelled','refunding','refunded','exception'].map(x=>`<option value="${x}" ${x===st?'selected':''}>${STATUS[x]}</option>`).join('')}</select></div>
+ <table><tr><th>闲鱼订单号</th><th>商品</th><th>SKU</th><th>下单时间</th><th>状态</th><th></th></tr>
+ ${list.map(o=>`<tr><td>${esc(o.xianyu_order_no)}</td><td>${esc(o.product_name_snapshot)}</td><td>${esc(o.product_sku_snapshot)}</td><td>${esc((o.order_time||'').slice(0,16).replace('T',' '))}</td><td>${tag(o.status)}</td>
+ <td><button class="btn" onclick="openDelivery('${o.id}')">交付</button>
+ <select onchange="setOrderStatus('${o.id}',this.value)"><option value="">改状态…</option>${['pending','ready','cancelled','refunding','refunded','exception'].map(x=>`<option value="${x}">${STATUS[x]}</option>`).join('')}</select></td></tr>`).join('')}</table></div>`}
+async function lookupSku(){const sku=o_sku.value.trim();if(!sku)return;
+ const list=(await api('/api/products?q='+encodeURIComponent(sku))).data;const p=list.find(x=>x.sku===sku);
+ o_preview.innerHTML=p?`✓ <b>${esc(p.name)}</b>（${esc(p.category)}）卡片照片 ${p.images.filter(i=>i.image_type!=='receipt').length} 张，小票 ${p.images.filter(i=>i.image_type==='receipt').length} 张`:'<span class="tag warn">商品不存在，请先录入商品</span>'}
+async function saveOrder(){try{const r=await post('/api/orders',{xianyu_order_no:o_no.value,sku:o_sku.value,buyer_note:o_buyer.value,order_amount:o_amt.value?+o_amt.value:null,internal_note:o_note.value});toast(r.message);openDelivery(r.data.id)}catch(e){toast(e.message)}}
+async function setOrderStatus(id,s){if(!s)return;try{await put('/api/orders/'+id,{status:s});toast('状态已更新')}catch(e){toast(e.message)}vOrders()}
+
+async function openDelivery(id){view='delivery';renderNav();curOrder=(await api('/api/orders/'+id)).data;vDelivery()}
+async function vDelivery(){const orders=(await api('/api/orders')).data;
+ if(!curOrder&&orders.length)curOrder=(await api('/api/orders/'+orders[0].id)).data;const o=curOrder;
+ $('#main').innerHTML=`<div class="card"><h2>交付中心</h2><label>选择订单</label>
+ <select onchange="openDelivery(this.value)">${orders.map(x=>`<option value="${x.id}" ${o&&x.id===o.id?'selected':''}>${esc(x.xianyu_order_no)} · ${esc(x.product_name_snapshot)} · ${STATUS[x.status]}</option>`).join('')||'<option>暂无订单</option>'}</select>
+ ${o?`<p>订单号：<b>${esc(o.xianyu_order_no)}</b>　商品：${esc(o.product_name_snapshot)}　SKU：${esc(o.product_sku_snapshot)}　状态：${tag(o.status)}
+ ${o.sent_at?`<br><span class="tag warn">已于 ${esc(o.sent_at.slice(0,16).replace('T',' '))} 标记发送，请勿重复发送</span>`:''}</p>
+ <h3>卡片照片</h3>${imgGrid(o.product.images.filter(i=>i.image_type!=='receipt'),false)}
+ <h3>日本购买小票</h3>${imgGrid(o.product.images.filter(i=>i.image_type==='receipt'),false)}
+ <h3>交付完整性检查</h3><div class="check">${[['front','正面照片'],['back','背面照片'],['detail','细节照片'],['receipt','日本购买小票']].map(([k,n])=>`${o.checks[k]?'✓':'✗'} ${n}`).join('<br>')}</div>
+ ${o.missing.length?`<p><span class="tag warn">缺少：${o.missing.join('、')}</span> <button class="btn ghost" onclick="editProduct('${o.product_id}')">去商品页补充照片</button></p>`:''}
+ <h3>交付操作（生成 ZIP 不等于已发送，发送需你在闲鱼手动完成）</h3>
+ <button class="btn" ${o.can_generate?'':'disabled'} onclick="genZip()">生成 ZIP</button>
+ <a href="/api/orders/${o.id}/download-delivery"><button class="btn ghost">下载 ZIP</button></a>
+ <button class="btn ghost" onclick="copyText(deliveryTpl)">复制交付说明</button>
+ <button class="btn" onclick="markSent()">标记已发送</button><button class="btn" onclick="markCompleted()">标记已完成</button>
+ <label style="display:block;margin-top:10px">交付说明模板（可在系统设置修改）</label>
+ <textarea id="deliveryTpl" rows="7">${esc(o.delivery_template)}</textarea>`:''}</div>`}
+async function genZip(){try{curOrder=(await post(`/api/orders/${curOrder.id}/generate-delivery`)).data;toast('交付包已生成，请下载后人工在闲鱼发送');vDelivery()}catch(e){toast(e.message)}}
+async function markSent(){const again=['sent','completed'].includes(curOrder.status);
+ if(!confirm(again?'该订单已标记发送，确定要再次标记吗？':'请确认你已经在闲鱼实际发送了照片。'))return;
+ try{curOrder=(await post(`/api/orders/${curOrder.id}/mark-sent`,{confirm:true,reconfirm:again})).data;toast('已标记发送');vDelivery()}catch(e){toast(e.message)}}
+async function markCompleted(){if(!confirm('确认实际交付已全部完成？'))return;
+ try{curOrder=(await post(`/api/orders/${curOrder.id}/mark-completed`,{confirm:true,reconfirm:curOrder.status==='completed'})).data;toast('已标记完成');vDelivery()}catch(e){toast(e.message)}}
+async function copyText(el){await navigator.clipboard.writeText(el.value);toast('已复制，去闲鱼粘贴发送')}
+
+async function vAI(){const products=(await api('/api/products')).data;
+ $('#main').innerHTML=`<div class="card"><h2>AI 客服辅助</h2>
+ <p class="muted">粘贴买家消息 → 生成建议回复 → 人工检查 → 复制到闲鱼发送。系统不会自动发送，也不会把购买价格/内部备注发给买家。</p>
+ <label>商品（可选）</label><select id="ai_sku"><option value="">不选择</option>${products.map(p=>`<option value="${esc(p.sku)}">${esc(p.sku)} · ${esc(p.name)}</option>`).join('')}</select>
+ <label>买家消息</label><textarea id="ai_msg" rows="3" placeholder="例如：请问这是在日本购买的吗？有小票吗？"></textarea>
+ <button class="btn" onclick="genReply()">生成回复</button><div id="ai_warn"></div>
+ <label style="display:block;margin-top:10px">AI 建议回复</label><textarea id="ai_out" rows="4"></textarea>
+ <button class="btn ghost" onclick="copyText(ai_out)">复制回复</button><button class="btn ghost" onclick="genReply()">重新生成</button></div>`}
+async function genReply(){try{const r=(await post('/api/ai/generate-reply',{sku:ai_sku.value,buyer_message:ai_msg.value})).data;
+ ai_out.value=r.reply;ai_warn.innerHTML=(r.warning?`<p><span class="tag warn">${esc(r.warning)}</span></p>`:'')+`<p class="muted">来源：${r.source==='faq'?'FAQ 模板（AI 不可用时自动降级）':r.source}</p>`}catch(e){toast(e.message)}}
+
+async function vFAQ(){const list=(await api('/api/faq')).data;
+ $('#main').innerHTML=`<div class="card"><h2>FAQ 管理</h2>
+ <div class="row"><div><label>问题</label><input id="f_q"></div><div><label>分类</label><input id="f_cat"></div></div>
+ <label>标准回答</label><textarea id="f_a" rows="2"></textarea><button class="btn" onclick="addFAQ()">新增 FAQ</button>
+ <table><tr><th>问题</th><th>回答</th><th>分类</th><th>启用</th><th></th></tr>
+ ${list.map(f=>`<tr><td>${esc(f.question)}</td><td>${esc(f.answer)}</td><td>${esc(f.category||'')}</td>
+ <td><input type="checkbox" style="width:auto" ${f.enabled?'checked':''} onchange="toggleFAQ('${f.id}',this.checked)"></td>
+ <td><button class="btn danger" onclick="delFAQ('${f.id}')">删除</button></td></tr>`).join('')}</table></div>`}
+async function addFAQ(){try{await post('/api/faq',{question:f_q.value,answer:f_a.value,category:f_cat.value});toast('已添加');vFAQ()}catch(e){toast(e.message)}}
+async function toggleFAQ(id,on){await put('/api/faq/'+id,{enabled:on});toast(on?'已启用':'已停用')}
+async function delFAQ(id){if(confirm('删除这条 FAQ？')){await api('/api/faq/'+id,{method:'DELETE'});vFAQ()}}
+
+async function vSettings(){const s=(await api('/api/settings')).data;const logs=(await api('/api/logs')).data;
+ $('#main').innerHTML=`<div class="card"><h2>AI 配置</h2><label>Provider</label><select id="s_provider">
+ <option value="openai">OpenAI 兼容接口（本地模型 / 云端）</option><option value="ollama">Ollama 本地模型</option><option value="faq">仅 FAQ 模板（不用 AI）</option></select>
+ <div class="row"><div><label>接口地址</label><input id="s_url" value="${esc(s.ai_base_url)}"></div>
+ <div><label>模型名称（留空用默认）</label><input id="s_model" value="${esc(s.ai_model)}"></div></div>
+ <div class="row"><div><label>API Key（${s.ai_api_key_set?'已设置，留空不修改':'未设置，本地模型通常不需要'}）</label><input id="s_key" type="password" autocomplete="off"></div>
+ <div><label>客服语气</label><input id="s_tone" value="${esc(s.ai_tone)}"></div></div>
+ <label>交付说明模板</label><textarea id="s_tpl" rows="7">${esc(s.delivery_template)}</textarea>
+ <button class="btn" onclick="saveSettings()">保存设置</button></div>
+ <div class="card"><h2>数据备份与恢复</h2><p class="muted">备份包含数据库、全部商品/小票照片和非秘密配置。恢复前会自动备份当前数据。</p>
+ <a href="/api/system/backup"><button class="btn">下载备份 ZIP</button></a>
+ <label style="display:block;margin-top:12px">恢复备份（将覆盖当前数据）</label><input id="restore_file" type="file" accept=".zip">
+ <button class="btn danger" onclick="doRestore()">恢复</button></div>
+ <div class="card"><h2>操作日志（最近 200 条）</h2><table><tr><th>时间</th><th>对象</th><th>操作</th><th>详情</th></tr>
+ ${logs.map(l=>`<tr><td>${esc(l.created_at.slice(0,16).replace('T',' '))}</td><td>${esc(l.entity_type)}</td><td>${esc(l.action)}</td><td class="muted">${esc(l.details_json||'')}</td></tr>`).join('')}</table></div>`;
+ s_provider.value=s.ai_provider}
+async function saveSettings(){try{await put('/api/settings',{ai_provider:s_provider.value,ai_base_url:s_url.value,ai_model:s_model.value,ai_api_key:s_key.value,ai_tone:s_tone.value,delivery_template:s_tpl.value});toast('设置已保存')}catch(e){toast(e.message)}}
+async function doRestore(){const f=restore_file.files[0];if(!f)return toast('请选择备份文件');
+ if(!confirm('恢复将覆盖当前数据（系统会先自动备份当前数据），确定继续？'))return;
+ const fd=new FormData();fd.append('file',f);
+ try{const r=await api('/api/system/restore',{method:'POST',body:fd});toast(r.message);go('home')}catch(e){toast(e.message)}}
+go('home');
+</script></body></html>
