@@ -353,7 +353,9 @@ def hold_case(chat, text, kw, img=None):
     eng.on_message(raw(chat, "b-" + chat, text, mid="m-" + chat, img=img), "777")
     conv, _ = rows_of(chat); eng.reply(conv["id"])
     _, rr = rows_of(chat)
-    return rr[-1]["status"] == "hold" and kw in (rr[-1]["hold_reason"] or ""), rr[-1]
+    ins = [x for x in rr if x["direction"] == "in"]
+    return (bool(ins) and ins[-1]["status"] == "hold"
+            and kw in (ins[-1]["hold_reason"] or "")), (ins[-1] if ins else None)
 
 ok, last = hold_case(f"ENG-B-{U4}", "能退款吗？", "退款")
 check("引擎：敏感词转人工", ok, str(last))
@@ -363,7 +365,7 @@ ok, last = hold_case(f"ENG-D-{U4}", "", "图片", img="http://i/1.jpg")
 check("引擎：图片转人工", ok and last["msg_type"] == "image", str(last))
 
 n_before = len(rows_of(chatA)[1])
-eng.on_message(raw(chatA, "777", fake.sent[-1][2], mid="mEcho", nick="卖家"), "777")
+eng.on_message(raw(chatA, "777", fake.sent[0][2], mid="mEcho", nick="卖家"), "777")  # chatA 的 FAQ 回复（第一条发送）
 check("引擎：发送回显合并不重复", len(rows_of(chatA)[1]) == n_before)
 eng.on_message(raw(chatA, "777", "我在手机闲鱼上回你", mid="mPhone",
                    ts=NOW + 60000, nick="卖家"), "777")
@@ -522,11 +524,14 @@ s6 = app.sync_products(fetch_detail=fake_fetch, download_image=fake_dl, fetch_li
 check("同步：列表页失败自动重试一次", flaky_n["n"] == 2 and s6["list_error"] == "",
       str((flaky_n["n"], s6.get("list_error"))))
 
-check("引擎：AI 决策宽容解析",
-      app.parse_decision('```json\n{"action":"reply","reply":"在的","reason":""}\n```')["reply"] == "在的" and
-      app.parse_decision('前言{"action":"hold","reply":"","reason":"砍价"}后语')["action"] == "hold" and
-      app.parse_decision("纯文本回复")["action"] == "reply" and
-      app.parse_decision('{"action":"reply","reply":""}')['action'] == "hold")
+d = app.parse_decision('```json\n{"action":"reply","reply":"在的","reason":""}\n```')
+check("决策解析：代码块 + 旧 action 格式兼容", d["reply"] == "在的" and d["needs_human"] is False, str(d))
+d = app.parse_decision('前言{"reply":"问一下老板哈","needs_human":true,"reason":"价格"}后语')
+check("决策解析：散文嵌 JSON + needs_human", d["needs_human"] is True and "老板" in d["reply"], str(d))
+d = app.parse_decision("纯文本没有 JSON")
+check("决策解析：纯文本当回复", d["reply"] == "纯文本没有 JSON" and d["needs_human"] is False, str(d))
+d = app.parse_decision('{"reply":"","needs_human":false}')
+check("决策解析：空回复兜底过渡话术", d["reply"] == app.DEFAULT_ACK and d["needs_human"] is True, str(d))
 
 cc = app.db()
 cc.execute("INSERT OR REPLACE INTO settings VALUES('ai_provider','openai')")
@@ -537,15 +542,18 @@ chatH = f"ENG-H-{U4}"
 eng.on_message(raw(chatH, "buyerH", "这张卡什么版本", mid="mH"), "777")
 convH, _ = rows_of(chatH); eng.reply(convH["id"])
 _, rH = rows_of(chatH)
-check("引擎：AI 不可用且弱匹配 → 转人工",
-      rH[-1]["status"] == "hold" and "AI 不可用" in rH[-1]["hold_reason"] and len(fake.sent) == n_sent, str(rH[-1]))
+inH = [x for x in rH if x["direction"] == "in"]
+outsH = [x for x in rH if x["direction"] == "out"]
+check("引擎：AI 不可用且弱匹配 → 过渡话术照发 + 待人工",
+      inH and inH[-1]["status"] == "hold" and "AI 不可用" in (inH[-1]["hold_reason"] or "")
+      and outsH and outsH[-1]["source"] == "ack" and len(fake.sent) == n_sent + 1, str(rH))
 chatI = f"ENG-I-{U4}"
 eng.on_message(raw(chatI, "buyerI", "有小票吗", mid="mI"), "777")
 convI, _ = rows_of(chatI); eng.reply(convI["id"])
 _, rI = rows_of(chatI)
 outsI = [x for x in rI if x["direction"] == "out"]
 check("引擎：AI 不可用但强匹配 → FAQ 兜底发送",
-      outsI and outsI[-1]["source"] == "faq" and outsI[-1]["status"] == "sent" and len(fake.sent) == n_sent + 1,
+      outsI and outsI[-1]["source"] == "faq" and outsI[-1]["status"] == "sent" and len(fake.sent) == n_sent + 2,
       str(rI))
 cc = app.db()
 cc.execute("INSERT OR REPLACE INTO settings VALUES('ai_provider','faq')")
@@ -567,13 +575,43 @@ check("引擎：已让位 → AI 不再发送", len(fake.sent) == n_before, str(
 
 chatZ = f"ENG-Z-{U4}"
 eng.on_message(raw(chatZ, "buyerZ", "能退款吗", mid="mZ1"), "777")
-convZ, _ = rows_of(chatZ); eng.reply(convZ["id"])   # 敏感词 → hold
+convZ, _ = rows_of(chatZ); eng.reply(convZ["id"])   # 过渡话术照发 + hold
+n_z = len(fake.sent)
 eng.on_message(raw(chatZ, "777", "可以退的，别担心", mid="mZ2",
                    ts=NOW + 130000, nick="卖家"), "777")
 _, rZ = rows_of(chatZ)
 inZ = [x for x in rZ if x["direction"] == "in"]
 check("引擎：卖家替答了转人工的消息 → hold 清除",
-      inZ and inZ[-1]["status"] == "resolved" and len(fake.sent) == n_before, str(inZ[-1:]))
+      inZ and inZ[-1]["status"] == "resolved" and len(fake.sent) == n_z, str(inZ[-1:]))
+
+# ---- AI 在线：自然回应 + 按需转人工（monkeypatch call_ai）----
+orig_call = app.call_ai
+cc = app.db()
+cc.execute("INSERT OR REPLACE INTO settings VALUES('ai_provider','openai')")
+cc.commit(); cc.close()
+n0 = len(fake.sent)
+app.call_ai = lambda s, p, prompt: '{"reply":"在的哦～","needs_human":false,"reason":""}'
+chatN = f"ENG-N-{U4}"
+eng.on_message(raw(chatN, "buyerN", "在吗", mid="mN"), "777")
+convN, _ = rows_of(chatN); eng.reply(convN["id"])
+_, rN = rows_of(chatN)
+inN = [x for x in rN if x["direction"] == "in"]
+outsN = [x for x in rN if x["direction"] == "out"]
+check("引擎：AI 自然回应且无需人工 → 直发 auto_sent",
+      len(fake.sent) == n0 + 1 and fake.sent[-1][2] == "在的哦～"
+      and outsN and outsN[-1]["source"] == "ai" and inN[-1]["status"] == "auto_sent", str(rN[-2:]))
+app.call_ai = lambda s, p, prompt: '{"reply":"这个我问一下老板哈～","needs_human":true,"reason":"价格让不让"}'
+chatN2 = f"ENG-N2-{U4}"
+eng.on_message(raw(chatN2, "buyerN2", "能便宜点吗", mid="mN2"), "777")
+convN2, _ = rows_of(chatN2); eng.reply(convN2["id"])
+_, rN2 = rows_of(chatN2)
+inN2 = [x for x in rN2 if x["direction"] == "in"]
+outsN2 = [x for x in rN2 if x["direction"] == "out"]
+check("引擎：要拍板 → 回复照发 + 标待人工带原因",
+      len(fake.sent) == n0 + 2 and outsN2 and outsN2[-1]["status"] == "sent"
+      and inN2[-1]["status"] == "hold" and inN2[-1]["hold_reason"] == "价格让不让", str(rN2[-2:]))
+app.call_ai = orig_call
+cc = app.db(); cc.execute("INSERT OR REPLACE INTO settings VALUES('ai_provider','faq')"); cc.commit(); cc.close()
 
 print(f"\n结果：{passed} 通过，{failed} 失败")
 raise SystemExit(1 if failed else 0)

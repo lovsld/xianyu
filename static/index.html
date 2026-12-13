@@ -47,7 +47,7 @@ h2{margin:4px 0 12px}h3{margin:14px 0 8px}
 const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const STATUS={available:'可售',sold:'已售',paused:'暂停展示',archived:'归档'};
 const ITYPE={front:'正面',back:'背面',detail:'细节',other:'其他',receipt:'日本购买小票'};
-const SRC={ai:'AI 自动',faq:'FAQ 模板',human:'人工回复',self:'闲鱼端发送',system:'系统'};
+const SRC={ai:'AI 自动',faq:'FAQ 模板',ack:'过渡应答',human:'人工回复',self:'闲鱼端发送',system:'系统'};
 const CATS=['宝可梦','游戏王','明星卡','球星卡','礼品卡','代下单','其他'];
 let view='home', curConv=null, curProduct=null, debT, connT, chatT, CONN={};
 function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3200)}
@@ -219,7 +219,7 @@ async function vSettings(){const s=(await api('/api/settings')).data;const logs=
  <label><input type="checkbox" id="s_ar" style="width:auto" ${s.auto_reply_enabled==='1'?'checked':''}> 总开关（关闭后买家消息全部转人工，AI 不回复）</label>
  <label>防抖秒数（买家连续发消息时，等最后一条后多少秒再回复；0 = 立即）</label><input id="s_db" value="${esc(s.auto_debounce_sec||'6')}">
  <button class="btn" onclick="saveAR()">保存</button>
- <p class="muted">转人工规则：退款/真伪/争议/投诉、砍价包邮、图片、语音一律不自动回；其余由 AI 判断，拿不准也转人工。</p></div>
+ <p class="muted">AI 对每条买家消息都自然回应（像卖家本人闲聊）；议价/退款/争议/图片等需要拍板的，回复照发、再标「待人工」请你跟进。AI 不可用时用 FAQ 强匹配或过渡话术接住。</p></div>
  <div class="card"><h2>AI 配置</h2><label>Provider</label><select id="s_provider">
  <option value="openai">OpenAI 兼容接口（本地模型 / 云端）</option><option value="ollama">Ollama 本地模型</option><option value="faq">仅 FAQ 模板（不用 AI）</option></select>
  <div class="row"><div><label>接口地址</label><input id="s_url" value="${esc(s.ai_base_url)}"></div>

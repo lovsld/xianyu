@@ -92,6 +92,8 @@ ATTENTION_STATUSES = ("hold", "manual", "pending")
 # 命中即转人工（不经 AI）
 SENSITIVE = ["退款", "退货", "赔偿", "真伪", "假货", "争议", "投诉", "举报"]
 BARGAIN = ["刀", "便宜", "优惠", "最低", "包邮", "少点", "降价", "能少"]
+# AI 不可用且无 FAQ 可答时的过渡话术（保住「句句有回应」）
+DEFAULT_ACK = "您好，收到～这个我先确认一下，稍后回复您哈。"
 HISTORY_LIMIT = 10          # 进 AI 上下文的历史条数
 DEFAULT_FAQ = [
     ("这是日本购买的吗？", "您好，是的，这张卡是在日本购买的。", "购买"),
@@ -313,39 +315,49 @@ def faq_strong(rows, message, min_score=2):
 
 
 def parse_decision(raw):
-    """AI 输出 → {action, reply, reason}。宽容解析：JSON / 代码块 / 纯文本。"""
+    """AI 输出 → {reply, needs_human, reason}。
+
+    宽容解析：JSON / 代码块 / 散文里嵌 JSON / 纯文本（当回复发）/ 旧 action 格式。
+    reply 永远非空（空则回过渡话术并转人工）——「句句有回应」由这一层兜底。
+    """
     raw = (raw or "").strip()
     raw = re.sub(r"^```(?:json)?\s*", "", raw)
     raw = re.sub(r"\s*```$", "", raw).strip()
     obj = None
-    for candidate in (raw,):
-        try:
-            obj = json.loads(candidate)
-        except Exception:
-            m = re.search(r"\{.*\}", candidate, re.S)
-            if m:
-                try:
-                    obj = json.loads(m.group(0))
-                except Exception:
-                    obj = None
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        m = re.search(r"\{.*\}", raw, re.S)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+            except Exception:
+                obj = None
     if not isinstance(obj, dict):
-        return {"action": "reply", "reply": raw, "reason": ""}
-    action = str(obj.get("action", "")).strip().lower()
+        return {"reply": raw or DEFAULT_ACK, "needs_human": False, "reason": ""}
+
+    def as_bool(v):
+        return v if isinstance(v, bool) else str(v).strip().lower() in ("true", "1", "yes", "是")
+
     reply = str(obj.get("reply") or "").strip()
     reason = str(obj.get("reason") or "").strip()
-    if action not in ("reply", "hold"):
-        action = "reply" if reply else "hold"
-    if action == "reply" and not reply:
-        action, reason = "hold", (reason or "AI 返回空回复")
-    if action == "hold":
-        reply = ""
-    return {"action": action, "reply": reply, "reason": reason}
+    needs_human = as_bool(obj.get("needs_human"))
+    if "needs_human" not in obj and "action" in obj:  # 旧 action 格式兼容
+        needs_human = str(obj.get("action", "")).strip().lower() == "hold"
+    if not reply:  # 空回复视为模型失误：过渡话术 + 转人工
+        reply, needs_human = DEFAULT_ACK, True
+        reason = reason or "AI 返回空回复"
+    return {"reply": reply, "needs_human": needs_human, "reason": reason}
 
 
 # ---------------------------------------------------------------- 回复引擎
 
 class ReplyEngine:
-    """买家消息 → 落库去重 → 防抖 → 规则/AI 决策 → 自动发送或排队待人工。
+    """买家消息 → 落库去重 → 防抖 → AI 自然回复（句句有回应）。
+
+    需要拍板的消息（议价/退款/争议/图片/语音）在已回复的同时标「待人工」；
+    AI 不可用时强匹配 FAQ 直发，否则过渡话术 + 待人工。
+    卖家亲自在闲鱼端回过的消息 AI 让位。
 
     on_message 由闲鱼服务接收线程调用；reply 由防抖定时器线程调用；
     两个线程都通过独立的 sqlite 连接访问数据库。
@@ -569,14 +581,6 @@ class ReplyEngine:
                 c.commit()
                 return
             texts = [(m["msg_type"], m["content"] or "") for m in pending]
-            reason = self._rule_hold(texts)
-            if reason:
-                for m in pending:
-                    c.execute("UPDATE messages SET status='hold',hold_reason=? WHERE id=?",
-                              (reason, m["id"]))
-                log(c, "conversation", cid, "hold", {"reason": reason})
-                c.commit()
-                return
             product = None
             if conv["product_id"]:
                 product = c.execute("SELECT * FROM products WHERE id=?",
@@ -584,15 +588,7 @@ class ReplyEngine:
             history = self._history(c, cid)
             faq = faq_match(c, texts[-1][1])
             decision = self._ask(s, product, history, faq, texts)
-            if decision["action"] == "reply" and decision["reply"]:
-                self._send_reply(c, conv, pending, decision)
-            else:
-                reason = decision.get("reason") or "AI 拿不准"
-                for m in pending:
-                    c.execute("UPDATE messages SET status='hold',hold_reason=? WHERE id=?",
-                              (reason, m["id"]))
-                log(c, "conversation", cid, "hold", {"reason": reason, "source": "ai"})
-                c.commit()
+            self._send_reply(c, conv, pending, decision)
         except Exception:
             # 认领后失败：退回 pending，等下次防抖/人工处理，避免消息卡死
             try:
@@ -606,20 +602,24 @@ class ReplyEngine:
             c.close()
 
     @staticmethod
-    def _rule_hold(texts):
-        for typ, text in texts:
-            if typ == "image":
-                return "买家发来图片，需要人工查看"
-            if typ == "voice":
-                return "买家发来语音，需要人工收听"
-        joined = " ".join(t for _, t in texts)
-        for k in SENSITIVE:
-            if k in joined:
-                return f"提到「{k}」，涉及退款/真伪/争议，建议人工判断"
-        for k in BARGAIN:
-            if k in joined:
-                return f"买家在议价（「{k}」），让利于人工"
-        return None
+    def _topic_hints(texts):
+        """关键词 → 给 AI 的话题提示与强制转人工标记。
+
+        不再是硬闸门：AI 对每条消息都自然回应，关键词只影响
+        「是否额外标待人工」与提示语气（图片/语音 AI 看不到 → 强制）。
+        """
+        joined = " ".join(t for _, t in texts if t)
+        hints = []
+        if any(k in joined for k in SENSITIVE):
+            hints.append("退款/真伪/争议")
+        if any(k in joined for k in BARGAIN):
+            hints.append("议价/包邮")
+        if any(t == "image" for t, _ in texts):
+            hints.append("买家发图片")
+        if any(t == "voice" for t, _ in texts):
+            hints.append("买家发语音")
+        forced = any(t in ("image", "voice") for t, _ in texts)
+        return hints, forced
 
     @staticmethod
     def _history(c, cid):
@@ -634,25 +634,36 @@ class ReplyEngine:
         return "\n".join(out)
 
     def _ask(self, s, product, history, faq, texts):
+        """决策永远返回 {reply(非空), needs_human, reason, source}——句句有回应。"""
+        hints, forced = self._topic_hints(texts)
         provider = s.get("ai_provider", "faq")
         if provider in ("openai", "ollama"):
-            prompt = self._prompt(product, history, faq, texts, s.get("ai_tone", ""))
+            prompt = self._prompt(product, history, faq, texts, s.get("ai_tone", ""), hints)
             try:
                 raw = call_ai(s, provider, prompt)
                 d = parse_decision(raw)
                 d["source"] = "ai"
+                if forced and not d["needs_human"]:
+                    d["needs_human"] = True
+                    d["reason"] = d["reason"] or (
+                        "买家发来图片，需要人工查看" if any(t == "image" for t, _ in texts)
+                        else "买家发来语音，需要人工收听")
                 return d
             except Exception as e:
-                print("[引擎] AI 不可用，FAQ 兜底:", repr(e), file=sys.stderr)
+                print("[引擎] AI 不可用，FAQ/过渡话术兜底:", repr(e), file=sys.stderr)
+        # AI 不可用：强匹配 FAQ 直接答；否则过渡话术 + 转人工
+        base_reason = "AI 不可用" + (f"，涉及{'、'.join(hints)}" if hints else "")
         strong = faq_strong(faq, texts[-1][1])
         if strong:
-            return {"action": "reply", "reply": strong["answer"], "reason": "", "source": "faq"}
-        return {"action": "hold", "reply": "",
-                "reason": "AI 不可用且无匹配 FAQ", "source": "faq"}
+            return {"reply": strong["answer"], "needs_human": bool(hints),
+                    "reason": (base_reason + "，建议人工跟进") if hints else "",
+                    "source": "faq"}
+        return {"reply": DEFAULT_ACK, "needs_human": True,
+                "reason": base_reason + "，建议人工跟进", "source": "ack"}
 
     @staticmethod
-    def _prompt(product, history, faq, texts, tone):
-        public = "（本会话未关联商品，买家可能在问任意在售卡片）"
+    def _prompt(product, history, faq, texts, tone, hints):
+        public = "（本会话未关联商品，买家可能在问店里任意商品）"
         if product:
             lines = [f"商品名称：{product['name']}", f"分类：{product['category']}"]
             if product["description"]:
@@ -664,29 +675,33 @@ class ReplyEngine:
             public = "\n".join(lines)
         faq_txt = "\n".join(f"问：{r['question']}\n答：{r['answer']}" for r in faq) or "无"
         buyer_txt = "\n".join(t for _, t in texts if t) or "[图片]"
+        hint_line = ("\n话题提示（关键词命中，供拿捏分寸）：" + "、".join(hints)) if hints else ""
         return (
-            "你是闲鱼卖家「日本卡片代购」的中文客服助手。语气："
-            f"{tone or '自然、礼貌、简短'}。\n"
-            "买家的消息通过闲鱼聊天发来，你的回复将直接发送给买家。\n\n"
-            "规则：\n"
-            "1. 只使用下面给出的商品资料、FAQ 与会话历史；不编造成色、发货时间或售后承诺。\n"
-            "2. 资料里没有的信息、买家砍价、退款/真伪/争议话题 → action=hold 并写明原因。\n"
-            "3. 不透露购买成本、利润与内部备注。\n"
-            "4. 口语化中文，1~3 句，不用 markdown 符号，不复读买家的话。\n"
-            "5. 买家只是打招呼（在吗/你好）→ 简短自然回应即可。\n\n"
+            "你是闲鱼卖家「日本卡片代购」本人在回买家消息——不是客服机器人，"
+            "你的回复会原样出现在闲鱼聊天里，买家看到的每个字都是你打的。\n"
+            f"语气：{tone or '自然，像跟朋友聊天'}。口语化，可以用「～」「哈」「哦」，"
+            "1~3 句，别客套、别复读买家的话、不用 markdown。\n\n"
+            f"买家最新消息：\n{buyer_txt}{hint_line}\n\n"
+            "怎么回：\n"
+            "1. 句句有回应：买家说的每一点都自然接话；答不上来的部分用「我确认一下/稍后回你」带过，别装懂也别冷场。\n"
+            "2. 只用商品资料、FAQ、会话历史里的事实；资料里写得有的（产地/小票/价格/面额库存）就大方回答。\n"
+            "3. 砍价：资料里有价格就自然回（如「已经是最实在的价啦～」）；让不让拿不准 → 软接一句 + needs_human。\n"
+            "4. 退款/真伪/争议：保守自然地接（如「正品，有小票的」「没拆封都能退哈」），别把话说死 → needs_human。\n"
+            "5. 买家发图片/语音你看不到内容 → 自然接一句（如「看到图啦」）→ needs_human。\n"
+            "6. 打招呼/寒暄/简单确认 → 简短自然回应，needs_human=false。\n"
+            "7. 不透露购买成本、利润与内部备注。\n\n"
             f"关联商品资料：\n{public}\n\n"
             f"会话历史（旧→新，[买家]/[卖家]）：\n{history or '无'}\n\n"
             f"FAQ 参考：\n{faq_txt}\n\n"
-            f"买家最新消息：\n{buyer_txt}\n\n"
             '只输出一个 JSON（不要代码块）：'
-            '{"action":"reply 或 hold","reply":"发给买家的话，hold 时为空字符串",'
-            '"reason":"hold 的原因，reply 时为空字符串"}')
+            '{"reply":"发给买家的话（必填，自然口语）","needs_human":true或false,'
+            '"reason":"needs_human=true 时写原因，否则空字符串"}')
 
     def _send_reply(self, c, conv, pending, decision):
         """先落库（sending）再发送，保证闲鱼回显能合并进这条记录。"""
         cid = conv["id"]
         out_id = uid()
-        source = "ai" if decision.get("source") == "ai" else "faq"
+        source = decision.get("source") if decision.get("source") in ("ai", "faq", "ack") else "ai"
         myid = getattr(self.service, "myid", "") or None
         c.execute("""INSERT INTO messages
             (id,conversation_id,direction,source,sender_id,sender_nick,content,
@@ -710,10 +725,18 @@ class ReplyEngine:
             ok, err = False, "无连接服务"
         if ok:
             c.execute("UPDATE messages SET status='sent' WHERE id=?", (out_id,))
-            for m in pending:
-                c.execute("UPDATE messages SET status='auto_sent' WHERE id=?", (m["id"],))
+            if decision.get("needs_human"):
+                reason = decision.get("reason") or "AI 判断需人工跟进"
+                for m in pending:
+                    c.execute("UPDATE messages SET status='hold',hold_reason=? WHERE id=?",
+                              (reason, m["id"]))
+            else:
+                for m in pending:
+                    c.execute("UPDATE messages SET status='auto_sent',hold_reason=NULL "
+                              "WHERE id=?", (m["id"],))
             log(c, "conversation", cid, "auto_reply",
-                {"source": source, "reply": trunc(decision["reply"], 80)})
+                {"source": source, "needs_human": bool(decision.get("needs_human")),
+                 "reply": trunc(decision["reply"], 80)})
         else:
             c.execute("UPDATE messages SET status='failed' WHERE id=?", (out_id,))
             for m in pending:
@@ -1279,7 +1302,7 @@ class Handler(BaseHTTPRequestHandler):
                 "today_in": q("SELECT COUNT(*) FROM messages WHERE direction='in' "
                               "AND source='buyer' AND substr(created_at,1,10)=?", today),
                 "today_auto": q("SELECT COUNT(*) FROM messages WHERE direction='out' "
-                                "AND source IN ('ai','faq') AND substr(created_at,1,10)=?", today),
+                                "AND source IN ('ai','faq','ack') AND substr(created_at,1,10)=?", today),
                 "attention": q("SELECT COUNT(*) FROM messages WHERE status "
                                "IN ('hold','manual','pending')"),
                 "conversations": q("SELECT COUNT(*) FROM conversations"),
