@@ -64,6 +64,11 @@ check("mtop 签名 = md5(token&t&appKey&data)",
 check("cookie 解析/合并",
       p.trans_cookies("a=1; b=2") == {"a": "1", "b": "2"} and
       p.merge_cookies("a=1; b=2", {"b": "3", "c": "4"}) == "a=1; b=3; c=4")
+check("normalize_cookie 清洗粘贴污染（换行/前缀/重复键）",
+      p.normalize_cookie("a=1; b=2\nPriority: u=0, i") == "a=1; b=2" and
+      p.normalize_cookie("Cookie: a=1; b=2") == "a=1; b=2" and
+      p.normalize_cookie(" a=1 ; =x ; a=2; b=3 ") == "a=1; b=3" and
+      p.normalize_cookie("  ") == "")
 d = p.generate_device_id("999")
 check("device_id 形态（36位UUID样式+用户ID）",
       len(d) == 40 and d[:36].count("-") == 4 and d[37:] == "999" and d[14] == "4", d)
@@ -144,6 +149,18 @@ check("注册/ACK/心跳帧",
 res = p.fetch_im_token("unb=1; _m_h5_tk=x_1", "did", timeout=8)
 check("取 Token 不抛异常（假 Cookie 优雅失败）",
       isinstance(res, dict) and res["ok"] is False and bool(res["error"]), str(res))
+sess_item = {"data": base64.b64encode(json.dumps({
+    "chatType": 1, "sessionId": "62049254758",
+    "operation": {"receiverIds": ["777"], "sessionInfo": {
+        "sessionId": "62049254758", "sessionType": 1, "createTime": 1780456020000,
+        "extensions": {"itemId": "1055398050411", "itemTitle": "测试商品",
+                       "ownerUserId": "777", "extUserId": "888", "orderId": "123"}}}}).encode()).decode()}
+ss = p.parse_session_summary(sess_item, "777")
+check("会话摘要解析（vulcan 回填：对家/商品/标题）",
+      ss and ss["chat_id"] == "62049254758" and ss["peer_id"] == "888"
+      and ss["item_id"] == "1055398050411" and ss["item_title"] == "测试商品", str(ss))
+check("普通消息项不算会话摘要",
+      p.parse_session_summary({"data": base64.b64encode(b'{"1":{"2":"c@goofish"}}').decode()}, "777") is None)
 
 a, b = socket.socketpair()
 w = p.WSClient(); w.sock = a
@@ -340,10 +357,12 @@ check("引擎：图片转人工", ok and last["msg_type"] == "image", str(last))
 n_before = len(rows_of(chatA)[1])
 eng.on_message(raw(chatA, "777", fake.sent[-1][2], mid="mEcho", nick="卖家"), "777")
 check("引擎：发送回显合并不重复", len(rows_of(chatA)[1]) == n_before)
-eng.on_message(raw(chatA, "777", "我在手机闲鱼上回你", mid="mPhone", nick="卖家"), "777")
+eng.on_message(raw(chatA, "777", "我在手机闲鱼上回你", mid="mPhone",
+                   ts=NOW + 60000, nick="卖家"), "777")
 _, rA2 = rows_of(chatA)
+selfs = [x for x in rA2 if x["source"] == "self"]
 check("引擎：卖家手机回复记为 self/skipped",
-      rA2[-1]["source"] == "self" and rA2[-1]["status"] == "skipped" and rA2[-1]["direction"] == "out")
+      selfs and selfs[-1]["status"] == "skipped" and selfs[-1]["direction"] == "out", str(rA2[-1:]))
 
 chatE = f"ENG-E-{U4}"
 eng.on_message(raw(chatE, "buyerE", "在吗", mid="mE"), "777")
@@ -365,6 +384,19 @@ eng.on_message({"1": {"2": f"ENG-G-{U4}@goofish", "5": NOW, "3": "mG",
 _, rG = rows_of(f"ENG-G-{U4}")
 check("引擎：交易卡片只记录不回复",
       rG and rG[-1]["msg_type"] == "card" and rG[-1]["status"] == "skipped" and rG[-1]["source"] == "system")
+
+eng.backfill([{"chat_id": f"BF-{U4}", "peer_id": "b-bf", "item_id": item2,
+               "item_title": "回填测试", "order_id": None,
+               "create_ms": NOW - 86400000, "arouse_ms": NOW - 3600000}])
+convBF, _ = rows_of(f"BF-{U4}")
+check("引擎：会话回填（建会话+商品关联+标题）",
+      convBF and convBF["product_id"] == pid2 and convBF["item_title"] == "回填测试"
+      and convBF["buyer_id"] == "b-bf", str(convBF))
+eng.backfill([{"chat_id": f"BF-{U4}", "peer_id": "b-bf", "item_id": item2,
+               "item_title": "回填测试", "order_id": None,
+               "create_ms": NOW - 86400000, "arouse_ms": NOW - 3600000}])
+convBF2, _ = rows_of(f"BF-{U4}")
+check("引擎：回填幂等（重连不重复建）", convBF2 and convBF2["id"] == convBF["id"])
 
 check("引擎：AI 决策宽容解析",
       app.parse_decision('```json\n{"action":"reply","reply":"在的","reason":""}\n```')["reply"] == "在的" and

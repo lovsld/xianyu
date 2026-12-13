@@ -82,6 +82,35 @@ def merge_cookies(cookies_str, updates):
     return "; ".join(f"{k}={v}" for k, v in pairs.items())
 
 
+def normalize_cookie(s):
+    """清洗复制粘贴来的 Cookie 字符串。
+
+    实测踩坑：从 DevTools 复制请求头常会带上下一行（如 "\\nPriority: u=0, i"），
+    值里的裸换行会让 urllib 直接抛 Invalid header value。清洗规则：
+    - 去掉开头的 "Cookie:" 前缀；
+    - 只保留第一行；
+    - 只保留分号分隔、键名不含空白的 k=v 段；重复键取第一个。
+    """
+    s = str(s or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not s:
+        return ""
+    line = s.split("\n", 1)[0].strip()
+    if line[:7].lower() == "cookie:":
+        line = line[7:].strip()
+    parts, seen = [], set()
+    for part in line.split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or k in seen or any(ch.isspace() for ch in k):
+            continue
+        seen.add(k)
+        parts.append(f"{k}={v}")
+    return "; ".join(parts)
+
+
 def generate_sign(t, token, data, app_key=MTOP_APP_KEY):
     return hashlib.md5(f"{token}&{t}&{app_key}&{data}".encode()).hexdigest()
 
@@ -571,6 +600,46 @@ def decode_sync_data(sync_data):
     if "chatType" in parsed:      # 系统消息
         return None
     return parsed
+
+
+def parse_session_summary(sync_data, myid=""):
+    """/s/vulcan 会话摘要项 → 会话回填信息；普通消息项 → None。
+
+    首连时 ackDiff 推回的是会话级摘要（chatType 项）：sessionId、对家用户、
+    关联商品的 itemId/itemTitle/orderId、创建与最后活跃时间。没有消息正文，
+    但足够把存量会话铺进列表（可直接人工回复，新消息起实时记录）。
+    """
+    if not isinstance(sync_data, dict) or "data" not in sync_data:
+        return None
+    raw = sync_data["data"]
+    if not isinstance(raw, str):
+        return None
+    try:
+        padded = raw + "=" * (-len(raw) % 4)
+        j = json.loads(base64.b64decode(padded).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(j, dict) or "chatType" not in j:
+        return None
+    op = j.get("operation") or {}
+    si = op.get("sessionInfo") or {}
+    sid = str(si.get("sessionId") or j.get("sessionId") or "")
+    if not sid:
+        return None
+    ext = si.get("extensions") or {}
+    owner = str(ext.get("ownerUserId") or "")
+    other = str(ext.get("extUserId") or "")
+    myid_s = str(myid or "")
+    # 对家 =  extensions 里不是我的那个用户
+    peer = other if owner == myid_s else (owner if other == myid_s else (other or owner))
+    arouse = (((op.get("content") or {}).get("sessionArouse") or {})
+              .get("sessionArouseInfo") or {})
+    return {"chat_id": sid, "peer_id": peer or None,
+            "item_id": str(ext.get("itemId") or "") or None,
+            "item_title": str(ext.get("itemTitle") or "") or None,
+            "order_id": str(ext.get("orderId") or "") or None,
+            "create_ms": si.get("createTime") or 0,
+            "arouse_ms": arouse.get("arouseTimeStamp") or 0}
 
 
 def _decode_meta(v):

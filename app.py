@@ -108,7 +108,7 @@ def init_db():
       created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS conversations(
       id TEXT PRIMARY KEY, chat_id TEXT NOT NULL UNIQUE,
-      buyer_id TEXT, buyer_nick TEXT, item_id TEXT,
+      buyer_id TEXT, buyer_nick TEXT, item_id TEXT, item_title TEXT,
       product_id TEXT REFERENCES products(id),
       last_message TEXT, last_sender TEXT, last_message_at TEXT,
       mode TEXT NOT NULL DEFAULT 'auto',
@@ -142,6 +142,9 @@ def init_db():
         c.execute("ALTER TABLE products ADD COLUMN xianyu_item_id TEXT")
     if cols and "sell_price" not in cols:
         c.execute("ALTER TABLE products ADD COLUMN sell_price REAL")
+    ccols = {r["name"] for r in c.execute("PRAGMA table_info(conversations)")}
+    if ccols and "item_title" not in ccols:
+        c.execute("ALTER TABLE conversations ADD COLUMN item_title TEXT")
     if c.execute("SELECT COUNT(*) FROM faq").fetchone()[0] == 0:
         for q, a, cat in DEFAULT_FAQ:
             c.execute("INSERT INTO faq (id,question,answer,category,enabled,created_at,updated_at)"
@@ -398,6 +401,59 @@ class ReplyEngine:
                              (str(item_id),)).fetchone()
             if prod:
                 c.execute("UPDATE conversations SET product_id=? WHERE id=?", (prod["id"], cid))
+
+    def backfill(self, summaries):
+        """首连/重连回填：把 /s/vulcan 推来的会话摘要铺进会话列表。
+
+        只补空字段（实时消息永远优先），幂等，可在每次重连后重复执行。
+        没有消息正文——回填的会话可直接人工回复，买家下次发消息起有完整记录。
+        """
+        if not summaries:
+            return
+        c = db()
+        try:
+            new = 0
+            for s in summaries:
+                row = c.execute("SELECT * FROM conversations WHERE chat_id=?",
+                                (s["chat_id"],)).fetchone()
+                ts = ts_iso(s.get("arouse_ms") or s.get("create_ms"))
+                prod = None
+                if s.get("item_id"):
+                    prod = c.execute("SELECT id FROM products WHERE xianyu_item_id=? LIMIT 1",
+                                     (str(s["item_id"]),)).fetchone()
+                if row:
+                    sets, args = [], []
+                    if not row["buyer_id"] and s.get("peer_id"):
+                        sets.append("buyer_id=?"); args.append(s["peer_id"])
+                    if not row["item_id"] and s.get("item_id"):
+                        sets.append("item_id=?"); args.append(s["item_id"])
+                    if not row["item_title"] and s.get("item_title"):
+                        sets.append("item_title=?"); args.append(s["item_title"])
+                    if prod and not row["product_id"]:
+                        sets.append("product_id=?"); args.append(prod["id"])
+                    if sets:
+                        args.append(row["id"])
+                        c.execute("UPDATE conversations SET " + ",".join(sets) +
+                                  " WHERE id=?", args)
+                else:
+                    cid, t = uid(), now_iso()
+                    c.execute("""INSERT INTO conversations
+                        (id,chat_id,buyer_id,buyer_nick,item_id,item_title,product_id,
+                         last_message,last_sender,last_message_at,mode,created_at,updated_at)
+                        VALUES(?,?,?,?,?,?,?,NULL,NULL,?,'auto',?,?)""",
+                              (cid, s["chat_id"], s.get("peer_id"), None,
+                               s.get("item_id"), s.get("item_title"),
+                               prod["id"] if prod else None, ts, t, t))
+                    new += 1
+            if new:
+                log(c, "system", "conversations", "backfill",
+                    {"new": new, "seen": len(summaries)})
+            c.commit()
+            if new:
+                print(f"[引擎] 会话回填：新增 {new} 个（共收到 {len(summaries)} 条摘要）",
+                      file=sys.stderr)
+        finally:
+            c.close()
 
     def _schedule(self, cid):
         c = db()
@@ -657,7 +713,7 @@ class XianyuService:
                 s = get_settings(c)
             finally:
                 c.close()
-            cookie = (s.get("xy_cookie") or "").strip()
+            cookie = xy.normalize_cookie(s.get("xy_cookie"))  # 旧库里的脏数据也在这一步被清洗
             if not cookie:
                 self._set(cookie_state="missing", connected=False,
                           last_error="未配置闲鱼 Cookie")
@@ -764,10 +820,20 @@ class XianyuService:
             except Exception:
                 pass
             if xy.is_sync_package(data):
+                summaries = []
                 for sd in (data.get("body") or {}).get("syncPushPackage", {}).get("data") or []:
                     msg = xy.decode_sync_data(sd)
                     if msg:
                         self._deliver(msg)
+                    else:
+                        ss = xy.parse_session_summary(sd, self.myid)
+                        if ss:
+                            summaries.append(ss)
+                if summaries:
+                    try:
+                        self.engine.backfill(summaries)
+                    except Exception as e:
+                        print(f"[闲鱼] 会话回填失败: {e!r}", file=sys.stderr)
             elif isinstance(data.get("1"), dict):
                 self._deliver(data)
 
@@ -1171,8 +1237,10 @@ class Handler(BaseHTTPRequestHandler):
             if b.get("ai_api_key"):  # 空 = 保持不变；永不回显
                 c.execute("INSERT OR REPLACE INTO settings VALUES('ai_api_key',?)", (b["ai_api_key"],))
             if (b.get("xy_cookie") or "").strip():  # 空 = 保持不变
-                c.execute("INSERT OR REPLACE INTO settings VALUES('xy_cookie',?)",
-                          (b["xy_cookie"].strip(),))
+                nv = xy.normalize_cookie(b["xy_cookie"])
+                if not nv:
+                    raise ApiError(400, "Cookie 解析不出任何 k=v 段，请重新复制", "BAD_COOKIE")
+                c.execute("INSERT OR REPLACE INTO settings VALUES('xy_cookie',?)", (nv,))
                 cookie_changed = True
             c.commit()
             if cookie_changed and SERVICE:
@@ -1190,7 +1258,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.ok(st)
         if seg == ["xianyu", "test-cookie"] and method == "POST":
             b = self.read_json(); s = get_settings(c)
-            cookie = str(b.get("cookie") or "").strip() or (s.get("xy_cookie") or "").strip()
+            cookie = xy.normalize_cookie(str(b.get("cookie") or "")) or \
+                xy.normalize_cookie(s.get("xy_cookie") or "")
             if not cookie:
                 raise ApiError(400, "请先粘贴闲鱼 Cookie", "NO_COOKIE")
             myid = ""

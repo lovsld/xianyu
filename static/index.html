@@ -80,7 +80,7 @@ async function vHome(){const d=(await api('/api/dashboard')).data;
  <div class="card"><h2>闲鱼连接</h2><div id="xyconn">${xyConnHtml()}</div></div>
  <div class="card"><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" onclick="go('chats')">客服会话</button><button class="btn ghost" onclick="go('products')">商品管理（AI 知识库）</button><button class="btn ghost" onclick="go('settings')">系统设置</button></div></div>
  <div class="card"><h2>最近会话</h2><table><tr><th>买家</th><th>商品</th><th>最后消息</th><th>时间</th><th></th></tr>
- ${d.recent_conversations.map(x=>`<tr><td>${esc(x.buyer_nick||x.buyer_id||'—')}</td><td>${x.product_name?esc(x.product_name):'<span class="muted">未关联</span>'}</td>
+ ${d.recent_conversations.map(x=>`<tr><td>${esc(x.buyer_nick||x.buyer_id||'—')}</td><td>${esc(x.product_name||x.item_title||'未关联')}</td>
  <td class="ell" style="max-width:260px">${esc(x.last_message||'')}</td><td>${fmtT(x.last_message_at)}</td>
  <td>${x.attention?`<span class="tag warn">待人工 ${x.attention}</span>`:''}${x.mode==='manual'?' <span class="tag blue">接管</span>':''}
  <button class="btn ghost" onclick="openConv('${x.id}')">打开</button></td></tr>`).join('')||'<tr><td colspan=5 class="muted">暂无会话——配置 Cookie 连上闲鱼后，买家消息会自动出现在这里</td></tr>'}</table></div>`}
@@ -91,7 +91,7 @@ async function vChats(){const q=$('#cq')?.value||'';
  <div class="card" style="padding:8px"><input id="cq" placeholder="搜索买家 / 消息 / 商品" value="${esc(q)}" oninput="clearTimeout(debT);debT=setTimeout(vChats,350)">
  <div class="convl">${list.map(x=>`<div class="convitem ${curConv===x.id?'on':''}" onclick="openConv('${x.id}')">
  <div class="ell"><b>${esc(x.buyer_nick||x.buyer_id||'买家')}</b> ${x.mode==='manual'?'<span class="tag blue">接管</span>':''}${x.attention?`<span class="tag warn">待人工 ${x.attention}</span>`:''}</div>
- <div class="muted ell">${x.product_name?esc(x.product_name):'未关联商品'} · ${fmtT(x.last_message_at)}</div>
+ <div class="muted ell">${esc(x.product_name||x.item_title||'未关联商品')} · ${fmtT(x.last_message_at)}</div>
  <div class="muted ell">${esc(x.last_message||'')}</div></div>`).join('')||'<p class="muted" style="padding:12px">暂无会话</p>'}</div></div>
  <div id="chatpane" class="card">${curConv?'':'<h2>客服会话</h2><p class="muted">左侧选择一个会话：AI 自动回复的记录、待人工消息、手动回复都在这里。商品资料与 FAQ 在「商品管理 / FAQ」维护。</p>'}</div></div>`;
  if(curConv)await renderChat();
@@ -101,7 +101,7 @@ async function vChats(){const q=$('#cq')?.value||'';
    if(curConv)await renderChat(true)}catch(e){}},8000)}
 function convItemHtml(x){return `<div class="convitem ${curConv===x.id?'on':''}" onclick="openConv('${x.id}')">
  <div class="ell"><b>${esc(x.buyer_nick||x.buyer_id||'买家')}</b> ${x.mode==='manual'?'<span class="tag blue">接管</span>':''}${x.attention?`<span class="tag warn">待人工 ${x.attention}</span>`:''}</div>
- <div class="muted ell">${x.product_name?esc(x.product_name):'未关联商品'} · ${fmtT(x.last_message_at)}</div>
+ <div class="muted ell">${esc(x.product_name||x.item_title||'未关联商品')} · ${fmtT(x.last_message_at)}</div>
  <div class="muted ell">${esc(x.last_message||'')}</div></div>`}
 async function openConv(id){curConv=id;view='chats';renderNav();clearInterval(chatT);
  const pane=$('#chatpane');if(pane){await renderChat()}else{await vChats()}}
@@ -111,12 +111,13 @@ async function renderChat(keepScroll){const d=(await api('/api/conversations/'+c
  const nearBottom=keepScroll&&pane.querySelector('#chatmsgs')?(pane.querySelector('#chatmsgs').scrollTop+pane.querySelector('#chatmsgs').clientHeight>=pane.querySelector('#chatmsgs').scrollHeight-40):true;
  pane.innerHTML=`<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
  <b style="font-size:16px">${esc(d.buyer_nick||d.buyer_id||'买家')}</b>
+ ${d.item_title?`<span class="muted ell" style="max-width:300px">${esc(d.item_title)}</span>`:''}
  ${d.attention?`<span class="tag warn">待人工 ${d.attention}</span>`:''}${d.mode==='manual'?'<span class="tag blue">已接管</span>':'<span class="tag ok">AI 自动</span>'}
  <select onchange="linkProd(this.value)" style="width:auto;max-width:260px"><option value="">关联商品…</option>
  ${prods.map(p=>`<option value="${p.id}" ${d.product_id===p.id?'selected':''}>${esc(p.sku)} · ${esc(p.name)}</option>`).join('')}</select>
  <button class="btn ghost" onclick="toggleMode()">${d.mode==='auto'?'接管（停 AI）':'交还 AI'}</button>
  ${d.attention?`<button class="btn ghost" onclick="clearAtt()">清掉待人工</button>`:''}</div>
- <div id="chatmsgs">${d.messages.map(bubble).join('')||'<p class="muted">暂无消息</p>'}</div>
+ <div id="chatmsgs">${d.messages.map(bubble).join('')||'<p class="muted">暂无消息记录。存量会话（首连回填）不含历史正文，买家下次发消息起会完整记录——现在也可以直接回复。</p>'}</div>
  <textarea id="chat_reply" rows="2" placeholder="人工回复，直接发到闲鱼…"></textarea>
  <button class="btn" onclick="sendReply()">发送</button>
  <span class="muted">${CONN.connected?'':'<span class="tag warn">闲鱼未连接，发送会失败</span>'}</span>`;
