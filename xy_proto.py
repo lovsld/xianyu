@@ -410,44 +410,48 @@ class WSClient:
             pass
 
 
-# ---------------------------------------------------------------- IM Token
+# ---------------------------------------------------------------- mtop 通用请求
 
-def fetch_im_token(cookie_str, device_id, timeout=20):
-    """取 IM accessToken。返回 {ok, token, error, session_expired, cookies}。
+def mtop_request(cookie_str, api, data_dict, *, version="1.0", extra_params=None,
+                 extra_headers=None, origin=ORIGIN, referer=None, timeout=20):
+    """通用 mtop POST 调用。返回 (res_json|None, cookies_str, ret_msg)。
 
-    cookies 为合并 Set-Cookie 后的最新 cookie 字符串（调用方应持久化）。
-    不抛异常：网络/解析失败都体现在 ok/error 里。
+    - 令牌过期（FAIL_SYS_TOKEN_*）自动用 Set-Cookie 刷新后重试一次；
+    - 不抛异常：网络/解析失败 → res_json=None + 错误信息在 ret_msg。
     """
-    result = {"ok": False, "token": "", "error": "", "session_expired": False,
-              "cookies": cookie_str}
+    referer = referer or origin + "/"
     try:
         cookies = trans_cookies(cookie_str)
     except ValueError as e:
-        result["error"] = str(e)
-        return result
-    data_val = json.dumps({"appKey": IM_APP_KEY, "deviceId": device_id},
-                          separators=(",", ":"), ensure_ascii=False)
-    current_cookies = cookie_str
+        return None, cookie_str, str(e)
+    current = cookie_str
+    data_val = json.dumps(data_dict, separators=(",", ":"), ensure_ascii=False)
     last_err = ""
-    for _attempt in range(2):  # 令牌过期 → 用 Set-Cookie 刷新后重试一次
+    res_json = None
+    for _attempt in range(2):
         m_h5 = cookies.get("_m_h5_tk", "")
         sign_token = m_h5.split("_")[0] if m_h5 else ""
         t = str(int(time.time() * 1000))
-        sign = generate_sign(t, sign_token, data_val)
         params = {
-            "jsv": "2.7.2", "appKey": MTOP_APP_KEY, "t": t, "sign": sign,
-            "v": "1.0", "type": "originaljson", "accountSite": "xianyu",
-            "dataType": "json", "timeout": "20000", "api": TOKEN_API,
-            "sessionOption": "AutoLoginOnly", "spm_cnt": "a21ybx.im.0.0",
+            "jsv": "2.7.2", "appKey": MTOP_APP_KEY, "t": t,
+            "sign": generate_sign(t, sign_token, data_val),
+            "v": version, "type": "originaljson", "accountSite": "xianyu",
+            "dataType": "json", "timeout": "20000", "api": api,
+            "sessionOption": "AutoLoginOnly", "spm_cnt": "a21ybx.item.0.0",
         }
-        url = f"{MTOP_BASE}/{TOKEN_API}/1.0/?{urlencode(params)}"
+        if extra_params:
+            params.update(extra_params)
+        url = f"{MTOP_BASE}/{api}/{version}/?{urlencode(params)}"
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": origin, "Referer": referer,
+            "User-Agent": UA, "Cookie": current,
+        }
+        if extra_headers:
+            headers.update(extra_headers)
         req = urllib.request.Request(url, data=urlencode({"data": data_val}).encode(),
-                                     headers={
-                                         "Accept": "application/json",
-                                         "Content-Type": "application/x-www-form-urlencoded",
-                                         "Origin": ORIGIN, "Referer": ORIGIN + "/",
-                                         "User-Agent": UA, "Cookie": current_cookies,
-                                     }, method="POST")
+                                     headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = resp.read()
@@ -457,38 +461,138 @@ def fetch_im_token(cookie_str, device_id, timeout=20):
                         name, value = sc.split(";", 1)[0].split("=", 1)
                         set_cookies[name.strip()] = value.strip()
         except Exception as e:
-            result["error"] = f"请求异常: {e!r}"
+            last_err = f"请求异常: {e!r}"
             time.sleep(0.5)
             continue
         if set_cookies:
-            current_cookies = merge_cookies(current_cookies, set_cookies)
-            cookies = trans_cookies(current_cookies)
+            current = merge_cookies(current, set_cookies)
+            cookies = trans_cookies(current)
         try:
-            j = json.loads(body)
+            res_json = json.loads(body)
         except Exception:
-            result["error"] = "响应不是 JSON（可能触发风控）"
-            break
-        ret = (j.get("ret") or [""])[0]
-        result["cookies"] = current_cookies
+            return None, current, "响应不是 JSON（可能触发风控）"
+        ret = (res_json.get("ret") or [""])[0]
         if "SUCCESS::" in ret:
-            token = (j.get("data") or {}).get("accessToken") or ""
-            if token:
-                result.update(ok=True, token=token, error="")
-                return result
-            result["error"] = "SUCCESS 但无 accessToken"
-            break
+            return res_json, current, ret
         if any(mk in ret for mk in _TOKEN_EXPIRED_MARKERS):
             last_err = ret
             time.sleep(0.3)
             continue
-        if "SESSION_EXPIRED" in ret.upper():
-            result.update(error=ret or "Session 过期", session_expired=True)
-            return result
-        result["error"] = ret or "调用失败"
-        break
-    if not result["error"]:
-        result["error"] = last_err or "取 Token 失败"
+        return res_json, current, ret  # 业务失败，交给调用方判断
+    return res_json, current, last_err or "调用失败"
+
+
+# ---------------------------------------------------------------- IM Token
+
+def fetch_im_token(cookie_str, device_id, timeout=20):
+    """取 IM accessToken。返回 {ok, token, error, session_expired, cookies}。
+
+    cookies 为合并 Set-Cookie 后的最新 cookie 字符串（调用方应持久化）。
+    """
+    result = {"ok": False, "token": "", "error": "", "session_expired": False,
+              "cookies": cookie_str}
+    res, cookies, ret = mtop_request(
+        cookie_str, TOKEN_API,
+        {"appKey": IM_APP_KEY, "deviceId": device_id},
+        timeout=timeout)
+    result["cookies"] = cookies
+    if res is None:
+        result["error"] = ret or "取 Token 失败"
+        return result
+    if "SUCCESS::" in ret:
+        token = (res.get("data") or {}).get("accessToken") or ""
+        if token:
+            result.update(ok=True, token=token, error="")
+        else:
+            result["error"] = "SUCCESS 但无 accessToken"
+        return result
+    if "SESSION_EXPIRED" in ret.upper():
+        result.update(error=ret or "Session 过期", session_expired=True)
+        return result
+    result["error"] = ret or "调用失败"
     return result
+
+
+# ---------------------------------------------------------------- 商品（卖家后台）
+
+EDIT_DETAIL_API = "mtop.idle.pc.backend.idleitem.editdetail"
+SELLER_ORIGIN = "https://seller.goofish.com"
+SELLER_REFERER = "https://seller.goofish.com/?site=COMMONPRO"
+SELLER_EXTRA_PARAMS = {"idle_site_biz_code": "COMMONPRO",
+                       "spm_cnt": "a21107h.42826273.0.0"}
+SELLER_EXTRA_HEADERS = {"idle_site_biz_code": "COMMONPRO",
+                        "idle_user_group_member_id": ""}
+
+
+def rich_text_texts(raw):
+    """商品描述的富文本 JSON → 按顺序的纯文本片段列表（首段即标题）。"""
+    if not raw:
+        return []
+    try:
+        j = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return []
+    out = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == "text" and isinstance(v, str):
+                    out.append(v)
+                else:
+                    walk(v)
+        elif isinstance(node, list):
+            for x in node:
+                walk(x)
+
+    walk(j)
+    return out
+
+
+def fetch_item_detail(cookie_str, item_id, timeout=20):
+    """卖家后台商品编辑详情 → 商品摘要（标题/描述/价格/图片/类目）。
+
+    只对「自己是卖家」的商品成功；买家视角的商品返回 FAIL_BIZ_USER_NOT_AUTH。
+    返回 {ok, item_id, title, price, description, images, cat_name,
+          item_status, quantity, error, cookies}。
+    """
+    out = {"ok": False, "item_id": str(item_id), "title": "", "price": None,
+           "description": "", "images": [], "cat_name": "", "item_status": "",
+           "quantity": None, "error": "", "cookies": cookie_str}
+    res, cookies, ret = mtop_request(
+        cookie_str, EDIT_DETAIL_API, {"itemId": str(item_id)},
+        extra_params=dict(SELLER_EXTRA_PARAMS),
+        extra_headers=dict(SELLER_EXTRA_HEADERS),
+        origin=SELLER_ORIGIN, referer=SELLER_REFERER, timeout=timeout)
+    out["cookies"] = cookies
+    if res is None:
+        out["error"] = ret or "请求失败"
+        return out
+    if not ret.startswith("SUCCESS::"):
+        out["error"] = ret or "调用失败"
+        return out
+    data = res.get("data") or {}
+    text_dto = data.get("itemTextDTO")
+    texts = [t.strip() for t in rich_text_texts(
+        text_dto.get("richTextDesc") if isinstance(text_dto, dict) else "")
+        if t and t.strip()]
+    price = None
+    try:
+        cents = (data.get("itemPriceDTO") or {}).get("priceInCent")
+        if cents not in (None, ""):
+            price = round(int(cents) / 100, 2)
+    except Exception:
+        pass
+    images = [im.get("url") for im in (data.get("imageInfoDOList") or [])
+              if isinstance(im, dict) and im.get("url")]
+    out.update(ok=True,
+               title=texts[0] if texts else "",
+               description="\n".join(texts[1:]),
+               price=price, images=images,
+               cat_name=((data.get("itemCatDTO") or {}).get("catName") or ""),
+               item_status=str(data.get("itemStatus") or ""),
+               quantity=data.get("quantity"))
+    return out
 
 
 # ---------------------------------------------------------------- 消息解析

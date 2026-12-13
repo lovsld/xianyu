@@ -48,6 +48,7 @@ const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"]/g,c=>
 const STATUS={available:'可售',sold:'已售',paused:'暂停展示',archived:'归档'};
 const ITYPE={front:'正面',back:'背面',detail:'细节',other:'其他',receipt:'日本购买小票'};
 const SRC={ai:'AI 自动',faq:'FAQ 模板',human:'人工回复',self:'闲鱼端发送',system:'系统'};
+const CATS=['宝可梦','游戏王','明星卡','球星卡','礼品卡','代下单','其他'];
 let view='home', curConv=null, curProduct=null, debT, connT, chatT, CONN={};
 function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3200)}
 async function api(path,opt={}){const r=await fetch(path,opt);const j=await r.json().catch(()=>({}));if(!j.success)throw new Error(j.message||'请求失败');return j}
@@ -146,7 +147,7 @@ async function vProducts(){const q=$('#pq')?.value||'',cat=$('#pcat')?.value||''
  const list=(await api(`/api/products?q=${encodeURIComponent(q)}&category=${encodeURIComponent(cat)}&status=${st}`)).data;
  $('#main').innerHTML=`<div class="card"><h2>${curProduct?'编辑商品':'新增商品'}</h2>
  <div class="row"><div><label>商品名称 *</label><input id="p_name"></div><div><label>商品编号/SKU *（唯一）</label><input id="p_sku"></div></div>
- <div class="row"><div><label>分类 *</label><select id="p_cat">${['宝可梦','游戏王','明星卡','球星卡','其他'].map(x=>`<option>${x}</option>`).join('')}</select></div>
+ <div class="row"><div><label>分类 *</label><select id="p_cat">${CATS.map(x=>`<option>${x}</option>`).join('')}</select></div>
  <div><label>状态</label><select id="p_status">${['available','sold','paused','archived'].map(x=>`<option value="${x}">${STATUS[x]}</option>`).join('')}</select></div></div>
  <label>商品描述（可对买家公开，AI 客服会引用）</label><textarea id="p_desc" rows="2"></textarea>
  <div class="row"><div><label>日本购买价格（日元，内部）</label><input id="p_price" type="number"></div><div><label>购买日期</label><input id="p_date" type="date"></div></div>
@@ -162,8 +163,10 @@ async function vProducts(){const q=$('#pq')?.value||'',cat=$('#pcat')?.value||''
  <button class="btn" onclick="uploadImgs()">上传照片</button>
  <h3>卡片照片</h3>${imgGrid(curProduct.images.filter(i=>i.image_type!=='receipt'),true)}
  <h3>日本购买小票</h3>${imgGrid(curProduct.images.filter(i=>i.image_type==='receipt'),true)}`:''}</div>
- <div class="card"><h2>商品列表（AI 客服知识库）</h2><div class="row"><input id="pq" placeholder="搜索名称 / SKU" value="${esc(q)}" oninput="clearTimeout(debT);debT=setTimeout(vProducts,350)">
- <div class="row"><select id="pcat" onchange="vProducts()"><option value="">全部分类</option>${['宝可梦','游戏王','明星卡','球星卡','其他'].map(x=>`<option ${x===cat?'selected':''}>${x}</option>`).join('')}</select>
+ <div class="card"><h2 style="display:flex;gap:10px;align-items:center">商品列表（AI 客服知识库）
+ <button class="btn ghost" style="font-size:13px;padding:5px 12px" onclick="syncProducts()">⇩ 从闲鱼同步商品</button></h2>
+ <div class="row"><input id="pq" placeholder="搜索名称 / SKU" value="${esc(q)}" oninput="clearTimeout(debT);debT=setTimeout(vProducts,350)">
+ <div class="row"><select id="pcat" onchange="vProducts()"><option value="">全部分类</option>${CATS.map(x=>`<option ${x===cat?'selected':''}>${x}</option>`).join('')}</select>
  <select id="pst" onchange="vProducts()"><option value="">全部状态</option>${['available','sold','paused','archived'].map(x=>`<option value="${x}" ${x===st?'selected':''}>${STATUS[x]}</option>`).join('')}</select></div></div>
  <table><tr><th>SKU</th><th>名称</th><th>照片</th><th>闲鱼商品ID</th><th>状态</th><th></th></tr>
  ${list.map(p=>`<tr><td>${esc(p.sku)}</td><td>${esc(p.name)}</td><td>${p.images.filter(i=>i.image_type!=='receipt').length} 张</td>
@@ -176,6 +179,8 @@ const imgGrid=(imgs,editable)=>`<div class="imgs">${imgs.map(i=>`<figure><img sr
 async function saveProduct(){const b={name:p_name.value,sku:p_sku.value,category:p_cat.value,status:p_status.value,description:p_desc.value,purchase_price:p_price.value?+p_price.value:null,purchase_date:p_date.value||null,purchase_location:p_loc.value,sell_price:p_sell.value?+p_sell.value:null,xianyu_item_id:p_item.value,public_note:p_pub.value,internal_note:p_note.value};
  try{const r=curProduct?await put('/api/products/'+curProduct.id,b):await post('/api/products',b);curProduct=r.data;toast(r.message+'，现在可以上传照片');vProducts()}catch(e){toast(e.message)}}
 async function editProduct(id){curProduct=(await api('/api/products/'+id)).data;view='products';renderNav();vProducts();window.scrollTo(0,0)}
+async function syncProducts(){toast('正在从闲鱼同步商品…（每个商品要拉一次详情，稍等）');
+ try{const r=await post('/api/products/sync');toast(r.message);vProducts()}catch(e){toast(e.message)}}
 async function delProduct(){if(!confirm('确定删除该商品？已关联会话的商品只能归档。'))return;
  try{await api('/api/products/'+curProduct.id,{method:'DELETE'});curProduct=null;toast('已删除');vProducts()}catch(e){toast(e.message)}}
 async function uploadImgs(){const f=img_files.files;if(!f.length)return toast('请先选择图片');

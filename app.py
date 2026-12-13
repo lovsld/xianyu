@@ -40,7 +40,21 @@ BACKUPS_DIR = DATA / "backups"
 MAX_IMAGE = int(os.environ.get("JCD_MAX_IMAGE_MB", "15")) * 1024 * 1024
 JST = timezone(timedelta(hours=9))
 IMAGE_TYPES = {"front", "back", "detail", "other", "receipt"}
-CATEGORIES = {"宝可梦", "游戏王", "明星卡", "球星卡", "其他"}
+CATEGORIES = {"宝可梦", "游戏王", "明星卡", "球星卡", "礼品卡", "代下单", "其他"}
+
+
+def map_category(cat_name):
+    """闲鱼平台类目名 → 本系统分类（对不上就归「其他」，用户可手改）。"""
+    cat = (cat_name or "").strip()
+    if not cat:
+        return "其他"
+    if cat in CATEGORIES:
+        return cat
+    if "礼品卡" in cat:
+        return "礼品卡"
+    if "代下单" in cat or "商超" in cat:
+        return "代下单"
+    return "其他"
 PRODUCT_STATUS = {"available", "sold", "paused", "archived"}
 CONV_MODES = {"auto", "manual"}
 # 需要人工关注的消息状态（会话红/蓝点计数用）
@@ -776,6 +790,8 @@ class XianyuService:
                 hb = threading.Thread(target=self._heartbeat, args=(stop_ev, ws),
                                       daemon=True, name="xianyu-hb")
                 hb.start()
+                threading.Thread(target=self._auto_sync, daemon=True,
+                                 name="product-sync").start()
                 self._recv_loop(stop_ev, ws)
             except Exception as e:
                 print(f"[闲鱼] 连接异常: {e!r}", file=sys.stderr)
@@ -796,6 +812,15 @@ class XianyuService:
                 ws.send_text(json.dumps(xy.build_heartbeat()))
             except Exception:
                 return
+
+    def _auto_sync(self):
+        try:
+            summ = sync_products()
+            if summ.get("created") or summ.get("updated"):
+                print(f"[商品] 自动同步：新增 {summ['created']}、更新 {summ['updated']}",
+                      file=sys.stderr)
+        except Exception as e:
+            print(f"[商品] 自动同步失败: {e!r}", file=sys.stderr)
 
     def _recv_loop(self, stop_ev, ws):
         while not stop_ev.is_set():
@@ -858,6 +883,127 @@ class XianyuService:
             return True, ""
         except Exception as e:
             return False, f"发送异常：{e!r}"
+
+
+# ---------------------------------------------------------------- 商品同步
+
+def _download_image(url, timeout=20):
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": xy.UA, "Referer": "https://www.goofish.com/"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except Exception:
+        return None
+
+
+def sync_products(fetch_detail=None, download_image=None):
+    """从闲鱼卖家后台拉取商品详情，幂等 upsert 进商品库。
+
+    商品 ID 来源：已有会话（含首连回填）+ 已登记商品的闲鱼商品 ID——
+    闲鱼没有「我的商品列表」接口，有会话的商品必然覆盖（新品上架后几天内也会有会话）。
+
+    - 新建：sku=商品ID、名称/描述/售价/图片来自详情、分类按平台类目映射；
+    - 更新：只刷 名称/描述/售价 与缺失图片，不动用户手改的分类、状态、
+      内部备注、公开备注、购买信息和小票照片；
+    - 关联：同步后把 item_id 相同的会话挂到该商品（原本未关联的）。
+    """
+    fetch = fetch_detail or xy.fetch_item_detail
+    downloader = download_image or _download_image
+    c = db()
+    try:
+        s = get_settings(c)
+        cookie = xy.normalize_cookie(s.get("xy_cookie") or "")
+        if not cookie:
+            return {"ok": False, "total": 0, "created": 0, "updated": 0,
+                    "errors": [], "message": "未配置闲鱼 Cookie"}
+        item_ids = []
+        for r in c.execute("SELECT DISTINCT item_id FROM conversations "
+                           "WHERE item_id IS NOT NULL AND item_id != ''"):
+            item_ids.append(str(r["item_id"]))
+        for r in c.execute("SELECT xianyu_item_id FROM products "
+                           "WHERE xianyu_item_id IS NOT NULL AND xianyu_item_id != ''"):
+            v = str(r["xianyu_item_id"])
+            if v not in item_ids:
+                item_ids.append(v)
+        summ = {"ok": True, "total": len(item_ids), "created": 0, "updated": 0,
+                "errors": [], "message": ""}
+        for item_id in item_ids:
+            res = fetch(cookie, item_id)
+            if res.get("cookies") and res["cookies"] != cookie:
+                cookie = res["cookies"]
+                c.execute("INSERT OR REPLACE INTO settings VALUES('xy_cookie',?)",
+                          (cookie,))
+                c.commit()
+            if not res.get("ok"):
+                summ["errors"].append({"item_id": item_id,
+                                       "error": str(res.get("error", ""))[:60]})
+                time.sleep(0.3)
+                continue
+            title = (res.get("title") or "").strip() or f"闲鱼商品 {item_id}"
+            desc = (res.get("description") or "").strip() or None
+            price = res.get("price")
+            row = c.execute("SELECT * FROM products WHERE xianyu_item_id=?",
+                            (item_id,)).fetchone()
+            pid = None
+            if row:
+                pid = row["id"]
+                c.execute("UPDATE products SET name=?,description=?,sell_price=?,"
+                          "updated_at=? WHERE id=?", (title, desc, price, now_iso(), pid))
+                summ["updated"] += 1
+            else:
+                sku_taken = c.execute("SELECT 1 FROM products WHERE sku=?",
+                                      (item_id,)).fetchone()
+                sku = f"XY-{item_id}" if sku_taken else item_id
+                pid = uid()
+                t = now_iso()
+                c.execute("""INSERT INTO products
+                    (id,sku,name,category,description,purchase_price,purchase_date,
+                     purchase_location,status,internal_note,public_note,
+                     xianyu_item_id,sell_price,created_at,updated_at)
+                    VALUES(?,?,?,?,?,NULL,NULL,NULL,'available',NULL,NULL,?,?,?,?)""",
+                          (pid, sku, title, map_category(res.get("cat_name")), desc,
+                           item_id, price, t, t))
+                summ["created"] += 1
+                log(c, "product", pid, "sync_create",
+                    {"item_id": item_id, "title": trunc(title, 40)})
+            # 商品图：仅在还没有任何图片时补拉（最多 4 张，JPG/PNG/WEBP；HEIC 跳过）
+            if not c.execute("SELECT 1 FROM product_images WHERE product_id=? LIMIT 1",
+                             (pid,)).fetchone():
+                for url in (res.get("images") or [])[:4]:
+                    data = downloader(url)
+                    if not data or len(data) > MAX_IMAGE:
+                        continue
+                    ext, mime = detect_image(data)
+                    if not ext:
+                        continue
+                    ddir = PRODUCTS_DIR / pid
+                    ddir.mkdir(parents=True, exist_ok=True)
+                    iid = uid()
+                    (ddir / f"{iid}.{ext}").write_bytes(data)
+                    order = c.execute("SELECT COALESCE(MAX(display_order),-1) "
+                                      "FROM product_images WHERE product_id=?",
+                                      (pid,)).fetchone()[0] + 1
+                    fname = Path(str(url).split("?")[0]).name or f"{iid}.{ext}"
+                    c.execute("INSERT INTO product_images VALUES(?,?,?,?,?,?,?,?,?)",
+                              (iid, pid, fname, str(ddir / f"{iid}.{ext}"), "other",
+                               order, len(data), mime, now_iso()))
+            # 会话反向关联
+            c.execute("UPDATE conversations SET product_id=?,updated_at=? "
+                      "WHERE item_id=? AND product_id IS NULL", (pid, now_iso(), item_id))
+            c.commit()
+            time.sleep(0.3)
+        log(c, "system", "products", "sync",
+            {"total": summ["total"], "created": summ["created"],
+             "updated": summ["updated"], "errors": len(summ["errors"])})
+        c.commit()
+        summ["message"] = (f"同步 {summ['total']} 个商品：新增 {summ['created']}、"
+                           f"更新 {summ['updated']}")
+        if summ["errors"]:
+            summ["message"] += f"、跳过 {len(summ['errors'])}（详见日志）"
+        return summ
+    finally:
+        c.close()
 
 
 ENGINE = ReplyEngine()
@@ -1004,6 +1150,10 @@ class Handler(BaseHTTPRequestHandler):
                        item, b.get("sell_price"), t, t))
             log(c, "product", pid, "create", {"sku": b["sku"]}); c.commit()
             return self.ok(product_with_images(c, self.get_product(c, pid)), "商品已创建", 201)
+
+        if seg == ["products", "sync"] and method == "POST":
+            summ = sync_products()
+            return self.ok(summ, summ.get("message") or "同步完成")
 
         if len(seg) >= 2 and seg[0] == "products":
             pid = seg[1]
@@ -1258,10 +1408,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.ok(st)
         if seg == ["xianyu", "test-cookie"] and method == "POST":
             b = self.read_json(); s = get_settings(c)
-            cookie = xy.normalize_cookie(str(b.get("cookie") or "")) or \
-                xy.normalize_cookie(s.get("xy_cookie") or "")
-            if not cookie:
+            # 文本框非空 → 测它（哪怕清洗后为空也如实报错）；为空 → 测已保存的
+            raw_cookie = str(b.get("cookie") or "")
+            cookie = xy.normalize_cookie(raw_cookie) if raw_cookie.strip() \
+                else xy.normalize_cookie(s.get("xy_cookie") or "")
+            if not cookie and not raw_cookie.strip():
                 raise ApiError(400, "请先粘贴闲鱼 Cookie", "NO_COOKIE")
+            if not cookie:
+                return self.ok({"ok": False, "myid": "",
+                                "error": "Cookie 解析不出任何 k=v 段",
+                                "session_expired": False})
             myid = ""
             try:
                 myid = xy.trans_cookies(cookie).get("unb", "")

@@ -149,6 +149,14 @@ check("注册/ACK/心跳帧",
 res = p.fetch_im_token("unb=1; _m_h5_tk=x_1", "did", timeout=8)
 check("取 Token 不抛异常（假 Cookie 优雅失败）",
       isinstance(res, dict) and res["ok"] is False and bool(res["error"]), str(res))
+check("富文本描述 → 纯文本片段",
+      p.rich_text_texts(json.dumps({"children": [
+          {"type": "Element", "children": [{"type": "Text", "text": "标题"},
+                                           {"type": "Text", "text": "描述段"}]}]}))
+      == ["标题", "描述段"])
+fd = p.fetch_item_detail("unb=1; _m_h5_tk=x_1", "123", timeout=8)
+check("fetch_item_detail 失败优雅返回",
+      isinstance(fd, dict) and fd["ok"] is False and bool(fd["error"]), str(fd)[:160])
 sess_item = {"data": base64.b64encode(json.dumps({
     "chatType": 1, "sessionId": "62049254758",
     "operation": {"receiverIds": ["777"], "sessionInfo": {
@@ -397,6 +405,51 @@ eng.backfill([{"chat_id": f"BF-{U4}", "peer_id": "b-bf", "item_id": item2,
                "create_ms": NOW - 86400000, "arouse_ms": NOW - 3600000}])
 convBF2, _ = rows_of(f"BF-{U4}")
 check("引擎：回填幂等（重连不重复建）", convBF2 and convBF2["id"] == convBF["id"])
+
+# ---- 商品同步 ----
+check("分类映射（平台类目 → 本系统分类）",
+      app.map_category("商超代下单") == "代下单" and app.map_category("礼品卡") == "礼品卡"
+      and app.map_category("宝可梦") == "宝可梦" and app.map_category("母婴") == "其他"
+      and app.map_category("") == "其他")
+cc = app.db()
+cid_sync, t0 = uuid.uuid4().hex[:16], app.now_iso()
+cc.execute("""INSERT INTO conversations (id,chat_id,buyer_id,item_id,mode,created_at,updated_at)
+  VALUES(?,?,'b-sync','9001','auto',?,?)""", (cid_sync, f"SYNC-{U4}", t0, t0))
+cc.commit(); cc.close()
+
+def fake_fetch(cookie, item_id):
+    if item_id == "9001":
+        return {"ok": True, "item_id": "9001", "title": "Apple礼品卡【日区】", "price": 55.0,
+                "description": "日区充值卡", "images": ["http://img/a.jpg", "http://img/b.heic"],
+                "cat_name": "商超代下单", "item_status": "0", "quantity": 966,
+                "error": "", "cookies": cookie}
+    return {"ok": False, "item_id": item_id, "title": "", "price": None, "description": "",
+            "images": [], "cat_name": "", "item_status": "", "quantity": None,
+            "error": "FAIL_BIZ_USER_NOT_AUTH", "cookies": cookie}
+fake_dl = lambda url: png((10, 20, 30)) if url.endswith(".jpg") else None
+
+s1 = app.sync_products(fetch_detail=fake_fetch, download_image=fake_dl)
+cc = app.db()
+prod = cc.execute("SELECT * FROM products WHERE xianyu_item_id='9001'").fetchone()
+check("同步：新建商品（标题/售价/分类映射）",
+      prod and prod["name"] == "Apple礼品卡【日区】" and prod["sell_price"] == 55.0
+      and prod["category"] == "代下单" and prod["sku"] == "9001", str(prod and dict(prod)))
+imgs = cc.execute("SELECT COUNT(*) FROM product_images WHERE product_id=?",
+                  (prod["id"],)).fetchone()[0] if prod else 0
+check("同步：主图入库且 HEIC 跳过", imgs == 1, imgs)
+conv_sync = cc.execute("SELECT * FROM conversations WHERE chat_id=?", (f"SYNC-{U4}",)).fetchone()
+check("同步：会话反向关联", bool(prod) and conv_sync and conv_sync["product_id"] == prod["id"])
+check("同步：容忍非本人商品（NOT_AUTH 计入跳过）",
+      s1["created"] >= 1 and any(e["item_id"] != "9001" for e in s1["errors"]), str(s1))
+cc.close()
+s2 = app.sync_products(fetch_detail=fake_fetch, download_image=fake_dl)
+cc = app.db()
+prod2 = cc.execute("SELECT * FROM products WHERE xianyu_item_id='9001'").fetchone()
+imgs2 = cc.execute("SELECT COUNT(*) FROM product_images WHERE product_id=?",
+                   (prod2["id"],)).fetchone()[0]
+cc.close()
+check("同步：幂等（二次运行只更新、不新建、不重复图）",
+      s2["created"] == 0 and s2["updated"] >= 1 and imgs2 == 1, str((s2["created"], s2["updated"], imgs2)))
 
 check("引擎：AI 决策宽容解析",
       app.parse_decision('```json\n{"action":"reply","reply":"在的","reason":""}\n```')["reply"] == "在的" and
