@@ -404,7 +404,21 @@ class ReplyEngine:
                        dedup, status, ts))
             # 会话字段：买家昵称/商品ID 只补空，商品关联每条消息重试
             self._touch_conversation(c, cid, parsed, ts, fill_identity=True)
+            yielded = 0
+            if parsed["is_self"]:
+                # 卖家亲自在闲鱼端说话（非本系统发送的回显）→ AI 让位：
+                # 它之前的买家消息（待处理/处理中/待人工/接管）标为已处理，取消防抖定时器
+                cur = c.execute(
+                    "UPDATE messages SET status='resolved' WHERE conversation_id=? "
+                    "AND direction='in' AND status IN ('pending','processing','hold','manual') "
+                    "AND created_at<=?", (cid, ts))
+                yielded = cur.rowcount or 0
             c.commit()
+            if yielded:
+                with self._tlock:
+                    old = self._timers.pop(cid, None)
+                    if old:
+                        old.cancel()
             if source == "buyer":
                 log(c, "conversation", cid, "message_in",
                     {"text": trunc(parsed["text"], 60), "from": parsed["sender_nick"]})
@@ -682,6 +696,14 @@ class ReplyEngine:
                    decision["reply"], "out:" + out_id, now_iso()))
         c.commit()
         time.sleep(0.4)  # 连续发送之间略作间隔
+        # AI 决策期间卖家可能已亲自回复 → 让位，不重复发送
+        alive = c.execute("SELECT COUNT(*) FROM messages WHERE conversation_id=? "
+                          "AND direction='in' AND status='processing'", (cid,)).fetchone()[0]
+        if not alive:
+            c.execute("DELETE FROM messages WHERE id=? AND status='sending'", (out_id,))
+            log(c, "conversation", cid, "ai_yielded", {"reason": "卖家已亲自回复"})
+            c.commit()
+            return
         if self.service:
             ok, err = self.service.send_text(conv["chat_id"], conv["buyer_id"], decision["reply"])
         else:

@@ -551,5 +551,29 @@ cc = app.db()
 cc.execute("INSERT OR REPLACE INTO settings VALUES('ai_provider','faq')")
 cc.commit(); cc.close()
 
+# ---- 卖家亲自在手机闲鱼回复 → AI 让位 ----
+chatY = f"ENG-Y-{U4}"
+eng.on_message(raw(chatY, "buyerY", "这是日本买的吗", mid="mY1"), "777")
+convY, _ = rows_of(chatY)
+eng.on_message(raw(chatY, "777", "是的，日本购入", mid="mY2",
+                   ts=NOW + 120000, nick="卖家"), "777")
+_, rY = rows_of(chatY)
+inY = [x for x in rY if x["direction"] == "in"]
+check("引擎：卖家手机亲自回复 → 买家消息标为已处理",
+      inY and inY[-1]["status"] == "resolved", str(inY[-1:]))
+n_before = len(fake.sent)
+eng.reply(convY["id"])  # 就算定时器再触发也应空手而归
+check("引擎：已让位 → AI 不再发送", len(fake.sent) == n_before, str(fake.sent[n_before:]))
+
+chatZ = f"ENG-Z-{U4}"
+eng.on_message(raw(chatZ, "buyerZ", "能退款吗", mid="mZ1"), "777")
+convZ, _ = rows_of(chatZ); eng.reply(convZ["id"])   # 敏感词 → hold
+eng.on_message(raw(chatZ, "777", "可以退的，别担心", mid="mZ2",
+                   ts=NOW + 130000, nick="卖家"), "777")
+_, rZ = rows_of(chatZ)
+inZ = [x for x in rZ if x["direction"] == "in"]
+check("引擎：卖家替答了转人工的消息 → hold 清除",
+      inZ and inZ[-1]["status"] == "resolved" and len(fake.sent) == n_before, str(inZ[-1:]))
+
 print(f"\n结果：{passed} 通过，{failed} 失败")
 raise SystemExit(1 if failed else 0)
