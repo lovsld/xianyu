@@ -1,9 +1,23 @@
 #!/usr/bin/env python3
-"""End-to-end MVP tests against a running server (see README). Stdlib only."""
-import io, json, os, struct, urllib.request, urllib.error, uuid, zipfile, zlib
+"""V0.2 测试：协议层单元 + HTTP 接口 + 回复引擎行为。Stdlib only.
 
-BASE = os.environ.get("JCD_TEST_BASE", "http://127.0.0.1:18765")
+先启动服务（见 README）：
+  JCD_DATA_DIR=/tmp/jcd-test JCD_PORT=18765 python3 app.py &
+再运行：
+  python3 tests/test_mvp.py
+"""
+import base64, io, json, os, socket, struct, sys, threading, time
+import urllib.request, urllib.error, uuid, zipfile, zlib
+
+os.environ.setdefault("JCD_DATA_DIR", "/tmp/jcd-test")
+os.environ.setdefault("JCD_TEST_BASE", "http://127.0.0.1:18765")
+BASE = os.environ["JCD_TEST_BASE"]
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import xy_proto as p          # noqa: E402
+import app                   # noqa: E402  （与被测服务同一数据目录）
+
 passed = failed = 0
+U4 = uuid.uuid4().hex[:6]
 
 def check(name, cond, extra=""):
     global passed, failed
@@ -34,100 +48,352 @@ def png(rgb):
 
 def upload(pid, itype, files):
     boundary = "----" + uuid.uuid4().hex
-    body = b""
-    body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"image_type\"\r\n\r\n{itype}\r\n".encode()
+    body = f"--{boundary}\r\nContent-Disposition: form-data; name=\"image_type\"\r\n\r\n{itype}\r\n".encode()
     for name, data in files:
         body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; "
                  f"filename=\"{name}\"\r\nContent-Type: image/png\r\n\r\n").encode() + data + b"\r\n"
     body += f"--{boundary}--\r\n".encode()
-    s, raw = req("POST", f"/api/products/{pid}/images", raw=body,
-                 ctype=f"multipart/form-data; boundary={boundary}")
-    return s, json.loads(raw)
+    return req("POST", f"/api/products/{pid}/images", raw=body,
+               ctype=f"multipart/form-data; boundary={boundary}")
 
-# 场景一 创建商品 + 上传照片
-s, r = jreq("POST", "/api/products", {"sku": "PKM001", "name": "宝可梦测试卡 A", "category": "宝可梦",
-                                     "purchase_price": 1200, "internal_note": "内部成本勿外泄"})
-check("创建商品", s == 201, str(r))
+# ================= A. 协议层单元（xy_proto） =================
+print("\n--- A. 协议层 ---")
+check("mtop 签名 = md5(token&t&appKey&data)",
+      p.generate_sign("123", "tok", "data") ==
+      __import__("hashlib").md5(b"tok&123&34839810&data").hexdigest())
+check("cookie 解析/合并",
+      p.trans_cookies("a=1; b=2") == {"a": "1", "b": "2"} and
+      p.merge_cookies("a=1; b=2", {"b": "3", "c": "4"}) == "a=1; b=3; c=4")
+d = p.generate_device_id("999")
+check("device_id 形态（36位UUID样式+用户ID）",
+      len(d) == 40 and d[:36].count("-") == 4 and d[37:] == "999" and d[14] == "4", d)
+
+def mpenc(v):  # 测试用最小 msgpack 编码器
+    if isinstance(v, bool): return b"\xc3" if v else b"\xc2"
+    if v is None: return b"\xc0"
+    if isinstance(v, int):
+        if 0 <= v < 128: return bytes([v])
+        if -32 <= v < 0: return bytes([v & 0xFF])
+        return b"\xcc" + bytes([v])
+    if isinstance(v, str):
+        b = v.encode()
+        if len(b) < 32: return bytes([0xa0 | len(b)]) + b
+        return b"\xda" + struct.pack(">H", len(b)) + b
+    if isinstance(v, dict):
+        out = bytes([0x80 | len(v)])
+        for k, val in v.items(): out += mpenc(k) + mpenc(val)
+        return out
+    if isinstance(v, list):
+        out = bytes([0x90 | len(v)])
+        for val in v: out += mpenc(val)
+        return out
+    raise TypeError(v)
+
+check("msgpack 解码（map/数组/负数/长字符串）",
+      p.MsgPack(mpenc({"k": "v", "n": 7, "a": [1, "x"], "f": True})).decode()
+      == {"k": "v", "n": 7, "a": [1, "x"], "f": True} and
+      p.MsgPack(mpenc(-5)).decode() == -5 and
+      p.MsgPack(mpenc("x" * 300)).decode() == "x" * 300)
+check("内容解释：文本/图片/语音/旧格式",
+      p.interpret_content({"contentType": 1, "text": {"text": "hi"}}) == ("hi", [], "text") and
+      p.interpret_content({"contentType": 2, "image": {"pics": [{"url": "http://a/1.jpg"}]}})[2] == "image" and
+      p.interpret_content({"contentType": 3, "audio": {}})[0] == "[语音消息]" and
+      p.interpret_content({"picUrl": "http://b/2.png"})[2] == "image")
+check("内容载荷：明文 JSON 与 base64 都认",
+      p.load_content_json('{"contentType":1}') is not None and
+      p.load_content_json(base64.b64encode(b'{"contentType":1}').decode()) is not None)
+check("同步包解码：base64-JSON / base64-msgpack / chatType 系统消息跳过",
+      p.decode_sync_data({"data": base64.b64encode(b'{"1":{"2":"c@goofish"}}').decode()}) == {"1": {"2": "c@goofish"}} and
+      p.decode_sync_data({"data": base64.b64encode(mpenc({"1": {"2": "c2@goofish"}})).decode()}) == {"1": {"2": "c2@goofish"}} and
+      p.decode_sync_data({"data": base64.b64encode(b'{"chatType":11}').decode()}) is None)
+
+def mkmsg(cid, sender, text, item_id="", ts=1734000000000, mid=None, nick="买家",
+          ext="", biz="", robot=None):
+    return {"1": {"2": f"{cid}@goofish", "5": ts, "3": mid,
+                  "10": {"senderUserId": f"{(robot or sender)}@goofish", "senderNick": nick,
+                         "reminderContent": text,
+                         "reminderUrl": f"https://x?itemId={item_id}&y=1" if item_id else "",
+                         "bizTag": biz, "extJson": ext},
+                  "6": {"3": {"5": json.dumps({"contentType": 1, "text": {"text": text}},
+                                              ensure_ascii=False)}}}}
+r = p.parse_chat_message(mkmsg("c1", "buyer9", "在吗", "88881", mid="m1"), "777")
+check("聊天消息解析（买家文本）",
+      r and r["chat_id"] == "c1" and r["sender_id"] == "buyer9" and r["text"] == "在吗"
+      and r["item_id"] == "88881" and not r["is_self"] and r["dedup_ids"] == ("m1",), str(r))
+check("卖家自己的消息识别", p.parse_chat_message(mkmsg("c1", "777", "hi"), "777")["is_self"])
+check("官方机器人识别", p.parse_chat_message(mkmsg("c1", "x", "hi", robot="2223046249624"), "777")["is_robot"])
+check("系统营销提示识别（MsgTips）",
+      p.parse_chat_message(mkmsg("c1", "b", "hi", ext=json.dumps({"msgArg1": "MsgTips"})), "777")["is_tip"])
+card = {"1": {"2": "c@goofish", "6": {"3": {"2": "[我已拍下，待付款]", "1": {"1": "b@goofish"}}}}}
+rc = p.parse_chat_message(card, "777")
+check("卡片消息解析", rc and rc["msg_type"] == "card" and rc["text"] == "[我已拍下，待付款]", str(rc))
+check("itemId 提取（reminderUrl / bizTag / extJson）",
+      p.extract_item_id(mkmsg("c", "b", "x", "111")) == "111" and
+      p.extract_item_id({"1": {"10": {"bizTag": '{"itemId":"222"}'}}}) == "222" and
+      p.extract_item_id({"1": {"10": {"extJson": '{"itemId":"333"}'}}}) == "333")
+sf = p.build_send_text_frame("cid1", "buyer9", "777", "你好")
+inner = json.loads(base64.b64decode(sf["body"][0]["content"]["custom"]["data"]))
+check("发送帧结构（cid/双层内容/收件人）",
+      sf["lwp"] == "/r/MessageSend/sendByReceiverScope" and sf["body"][0]["cid"] == "cid1@goofish"
+      and inner == {"contentType": 1, "text": {"text": "你好"}}
+      and sf["body"][1]["actualReceivers"] == ["buyer9@goofish", "777@goofish"])
+check("注册/ACK/心跳帧",
+      p.build_reg_frame("tok", "did")["headers"]["token"] == "tok" and
+      p.build_ack({"headers": {"mid": "m", "sid": "s"}})["code"] == 200 and
+      p.build_heartbeat()["lwp"] == "/!")
+res = p.fetch_im_token("unb=1; _m_h5_tk=x_1", "did", timeout=8)
+check("取 Token 不抛异常（假 Cookie 优雅失败）",
+      isinstance(res, dict) and res["ok"] is False and bool(res["error"]), str(res))
+
+a, b = socket.socketpair()
+w = p.WSClient(); w.sock = a
+b.sendall(p.encode_ws_frame(0x1, "LWP你好".encode(), mask=False))
+ok1 = w.recv_text() == "LWP你好"
+b.sendall(p.encode_ws_frame(0x1, b"frag1", mask=False, fin=False))
+b.sendall(p.encode_ws_frame(0x0, b"-frag2", mask=False, fin=True))
+ok2 = w.recv_text() == "frag1-frag2"
+b.sendall(p.encode_ws_frame(0x9, b"hb", mask=False))
+box = {}
+th = threading.Thread(target=lambda: box.setdefault("t", w.recv_text()), daemon=True); th.start()
+b.settimeout(2); pong = b.recv(64)
+b.sendall(p.encode_ws_frame(0x1, b"after", mask=False)); th.join(2)
+ok3 = pong[0] == 0x8A and box.get("t") == "after"
+b.sendall(p.encode_ws_frame(0x8, b"", mask=False))
+try: w.recv_text(); ok4 = False
+except p.WSClosed: ok4 = True
+check("WebSocket 帧编解码（文本/分片/ping-pong/close）", ok1 and ok2 and ok3 and ok4)
+
+# ================= B. HTTP 接口 =================
+print("\n--- B. HTTP 接口 ---")
+s, r = jreq("POST", "/api/products", {"sku": f"PKM-{U4}", "name": "宝可梦测试卡 A", "category": "宝可梦",
+                                       "purchase_price": 1200, "sell_price": "299",
+                                       "xianyu_item_id": f"XY-{U4}", "internal_note": "内部成本勿外泄"})
+check("创建商品（含闲鱼商品ID/在售价格）", s == 201 and r["data"]["sell_price"] == 299.0
+      and r["data"]["xianyu_item_id"] == f"XY-{U4}", str(r))
 pid = r["data"]["id"]
-s, r = jreq("POST", "/api/products", {"sku": "PKM001", "name": "重复", "category": "宝可梦"})
+s, r = jreq("POST", "/api/products", {"sku": f"PKM-{U4}", "name": "重复", "category": "宝可梦"})
 check("SKU 重复被拒绝", s == 409)
-for itype, name, rgb in [("front", "front.png", (255, 0, 0)), ("back", "back.png", (0, 255, 0)),
-                         ("detail", "detail.png", (0, 0, 255)), ("receipt", "receipt.png", (255, 255, 0))]:
+s, r = jreq("POST", "/api/products", {"sku": f"X-{U4}", "name": "重复ID", "category": "其他",
+                                       "xianyu_item_id": f"XY-{U4}"})
+check("闲鱼商品ID重复被拒绝", s == 409 and r["error_code"] == "ITEM_DUPLICATE")
+for itype, name, rgb in [("front", "front.png", (255, 0, 0)), ("receipt", "r.png", (255, 255, 0))]:
     s, r = upload(pid, itype, [(name, png(rgb))])
     check(f"上传{itype}照片", s == 201, str(r))
 s, r = upload(pid, "front", [("fake.png", b"not an image")])
 check("伪造图片被拒绝", s == 400)
-s, r = jreq("GET", f"/api/products/{pid}")
-check("商品详情含4张照片且小票单独标记",
-      len(r["data"]["images"]) == 4 and
-      sum(i["image_type"] == "receipt" for i in r["data"]["images"]) == 1)
 
-# 场景二 创建订单 + 自动匹配
-s, r = jreq("POST", "/api/orders", {"xianyu_order_no": "TEST001", "sku": "PKM001"})
-check("创建订单并自动匹配", s == 201 and r["data"]["can_generate"] and r["data"]["status"] == "ready", str(r))
-oid = r["data"]["id"]
+s, r = jreq("PUT", "/api/settings", {"xy_cookie": f"unb={U4}; _m_h5_tk=tok_1"})
+check("保存 Cookie", s == 200)
+s, r = jreq("GET", "/api/settings")
+check("Cookie 与 API Key 不回显",
+      "xy_cookie" not in r["data"] and r["data"]["xy_cookie_set"] is True and "ai_api_key" not in r["data"])
+s, r = jreq("PUT", "/api/settings", {"auto_reply_enabled": True, "auto_debounce_sec": "7"})
+s, r2 = jreq("GET", "/api/settings")
+check("自动回复开关/防抖保存", s == 200 and r2["data"]["auto_reply_enabled"] == "1"
+      and r2["data"]["auto_debounce_sec"] == "7")
+s, r = jreq("GET", "/api/xianyu/status")
+check("闲鱼状态接口", s == 200 and "cookie_state" in r["data"] and r["data"]["cookie_set"])
+s, r = jreq("POST", "/api/xianyu/test-cookie", {"cookie": "junk_no_equals"})
+check("测试坏 Cookie 优雅返回", s == 200 and r["data"]["ok"] is False and r["data"]["myid"] == "")
+s, r = jreq("POST", "/api/xianyu/reconnect")
+check("重连接口", s == 200)
 
-# 场景六 重复订单
-s, r = jreq("POST", "/api/orders", {"xianyu_order_no": "TEST001", "sku": "PKM001"})
-check("重复订单号被拒绝", s == 409 and r["error_code"] == "ORDER_DUPLICATE")
-s, r = jreq("POST", "/api/orders", {"xianyu_order_no": "TEST404", "sku": "NOPE"})
-check("不存在的 SKU 不能建单", s == 404)
+# 会话 fixtures（直接写库，模拟引擎已收过消息）
+c = app.db()
+def fixture_conv(chat_id, item_id=None, product_id=None, mode="auto",
+                 msgs=(("in", "buyer", "pending", "测试消息", "text", None),)):
+    cid, t = uuid.uuid4().hex[:16], app.now_iso()
+    c.execute("""INSERT INTO conversations (id,chat_id,buyer_id,buyer_nick,item_id,product_id,
+        last_message,last_sender,last_message_at,mode,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (cid, chat_id, "b-" + chat_id, "测试买家", item_id, product_id,
+               "测试消息", "买家", t, mode, t, t))
+    for i, (direction, source, status, content, mtype, reason) in enumerate(msgs):
+        c.execute("""INSERT INTO messages (id,conversation_id,direction,source,sender_id,
+            sender_nick,content,msg_type,dedup_key,status,hold_reason,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                  (uuid.uuid4().hex[:16], cid, direction, source, "b-" + chat_id,
+                   "测试买家" if direction == "in" else "卖家", content, mtype,
+                   f"fix:{chat_id}:{i}", status, reason, app.ts_iso(int(time.time() * 1000) + i)))
+    return cid
+c.execute("INSERT OR REPLACE INTO settings VALUES('ai_provider','faq')")
+c.commit()
+chat_id = f"CHAT-{U4}"
+conv_id = fixture_conv(chat_id, item_id=f"XY-{U4}", product_id=pid)
+c.commit(); c.close()
 
-# 场景三 生成交付包
-s, r = jreq("POST", f"/api/orders/{oid}/generate-delivery")
-check("生成 ZIP 且状态=已生成交付包（未自动已发送）",
-      s == 200 and r["data"]["status"] == "generated" and not r["data"]["sent_at"], str(r))
-s, raw = req("GET", f"/api/orders/{oid}/download-delivery")
-names = zipfile.ZipFile(io.BytesIO(raw)).namelist() if s == 200 else []
-check("ZIP 结构正确（01_card/02_receipt/delivery_info）",
-      any("01_card/front.png" in n for n in names) and
-      any("02_receipt/receipt.png" in n for n in names) and
-      any(n.endswith("delivery_info.txt") for n in names), str(names))
+s, r = jreq("GET", "/api/conversations")
+check("会话列表（含商品名/待人工计数）",
+      s == 200 and any(x["chat_id"] == chat_id and x["product_name"] for x in r["data"]))
+s, r = jreq("GET", f"/api/conversations/{conv_id}")
+check("会话详情（消息+商品）", s == 200 and r["data"]["product"]["sku"] == f"PKM-{U4}"
+      and len(r["data"]["messages"]) == 1)
+s, r = jreq("PUT", f"/api/conversations/{conv_id}", {"mode": "manual"})
+check("会话切换接管模式", s == 200 and r["data"]["mode"] == "manual")
+s, r = jreq("PUT", f"/api/conversations/{conv_id}", {"mode": "auto"})
+check("会话交还 AI", s == 200 and r["data"]["mode"] == "auto")
+s, r = jreq("PUT", f"/api/conversations/{conv_id}", {"product_id": None})
+check("解除商品关联", s == 200 and r["data"]["product_id"] is None)
+s, r = jreq("PUT", f"/api/conversations/{conv_id}", {"product_id": pid})
+check("关联商品", s == 200 and r["data"]["product_id"] == pid)
+s, r = jreq("PUT", f"/api/conversations/{conv_id}", {"clear_attention": True})
+check("清掉待人工", s == 200)
+s, r = jreq("POST", f"/api/conversations/{conv_id}/messages", {"content": "人工回复"})
+check("未连闲鱼时人工回复返回 503", s == 503 and r["error_code"] == "XY_NOT_READY", str(r))
+s, r = jreq("POST", f"/api/conversations/{conv_id}/messages", {"content": "  "})
+check("空回复被拒绝", s == 400)
+s, r = jreq("GET", "/api/conversations/nope")
+check("会话不存在 404", s == 404)
 
-# 场景四 人工交付状态流
-s, r = jreq("POST", f"/api/orders/{oid}/mark-sent", {})
-check("未确认不能标记已发送", s == 400)
-s, r = jreq("POST", f"/api/orders/{oid}/mark-sent", {"confirm": True})
-check("标记已发送并记录时间", s == 200 and r["data"]["status"] == "sent" and r["data"]["sent_at"])
-s, r = jreq("POST", f"/api/orders/{oid}/mark-sent", {"confirm": True})
-check("重复标记发送需再次确认", s == 409)
-s, r = jreq("POST", f"/api/orders/{oid}/mark-completed", {"confirm": True})
-check("标记已完成并记录时间", s == 200 and r["data"]["status"] == "completed" and r["data"]["completed_at"])
-
-# 场景五 缺少小票
-s, r = jreq("POST", "/api/products", {"sku": "PKM002", "name": "无小票卡", "category": "游戏王"})
-pid2 = r["data"]["id"]; upload(pid2, "front", [("f.png", png((1, 2, 3)))])
-s, r = jreq("POST", "/api/orders", {"xianyu_order_no": "TEST002", "sku": "PKM002"})
-oid2 = r["data"]["id"]
-check("缺小票订单可登记但提示缺失", s == 201 and "日本购买小票" in r["data"]["missing"])
-s, r = jreq("POST", f"/api/orders/{oid2}/generate-delivery")
-check("缺必需照片禁止生成交付包", s == 400 and r["error_code"] == "MISSING_PHOTOS")
-
-# 场景七 AI 客服（本地模型不可达时 FAQ 降级；内部信息不外泄）
-s, r = jreq("POST", "/api/ai/generate-reply",
-            {"sku": "PKM001", "buyer_message": "请问这是在日本购买的吗？有小票吗？"})
-check("AI/FAQ 生成中文回复", s == 200 and "日本" in r["data"]["reply"], str(r))
-check("回复不含内部价格/备注", "1200" not in r["data"]["reply"] and "内部成本" not in r["data"]["reply"])
-s, r = jreq("POST", "/api/ai/generate-reply", {"buyer_message": "我要退款，这是假货吗？"})
-check("敏感问题提醒人工判断", s == 200 and bool(r["data"]["warning"]))
-
-# Dashboard / 日志
 s, r = jreq("GET", "/api/dashboard")
-check("Dashboard 统计来自数据库", s == 200 and r["data"]["products"] >= 2 and r["data"]["completed"] >= 1)
+check("Dashboard 统计", s == 200 and r["data"]["products"] >= 1 and r["data"]["conversations"] >= 1
+      and "xianyu" in r["data"], str(r["data"])[:200])
+s, r = jreq("POST", "/api/faq", {"question": f"测试问题{U4}", "answer": "测试回答", "category": "测试"})
+check("FAQ 新增", s == 201)
+fid = r["data"]["id"]
+s, r = jreq("PUT", f"/api/faq/{fid}", {"enabled": False})
+check("FAQ 停用", s == 200 and r["data"]["enabled"] == 0)
+s, r = jreq("DELETE", f"/api/faq/{fid}")
+check("FAQ 删除", s == 200)
 s, r = jreq("GET", "/api/logs")
 check("操作日志有记录", s == 200 and len(r["data"]) >= 5)
+s, r = jreq("GET", "/api/nope")
+check("未知接口 404", s == 404)
 
-# 场景八 备份与恢复
+# 备份/恢复
 s, raw = req("GET", "/api/system/backup")
-bnames = zipfile.ZipFile(io.BytesIO(raw)).namelist() if s == 200 else []
-check("备份含数据库与照片", "database/app.db" in bnames and any(n.startswith("products/") for n in bnames), str(bnames))
+z = zipfile.ZipFile(io.BytesIO(raw)); names = z.namelist()
+sj = json.loads(z.read("settings.json"))
+check("备份含数据库与照片，且不含秘密配置",
+      s == 200 and "database/app.db" in names and any(n.startswith("products/") for n in names)
+      and "xy_cookie" not in sj and "ai_api_key" not in sj)
 boundary = "----" + uuid.uuid4().hex
 body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"backup.zip\"\r\n"
         "Content-Type: application/zip\r\n\r\n").encode() + raw + f"\r\n--{boundary}--\r\n".encode()
 s, raw2 = req("POST", "/api/system/restore", raw=body, ctype=f"multipart/form-data; boundary={boundary}")
 check("恢复备份成功", s == 200, raw2.decode()[:200])
-s, r = jreq("GET", "/api/products?q=PKM001")
-check("恢复后商品与照片完整", s == 200 and len(r["data"]) == 1 and len(r["data"][0]["images"]) == 4)
+s, r = jreq("GET", f"/api/conversations/{conv_id}")
+check("恢复后会话完整", s == 200 and r["data"]["product"]["sku"] == f"PKM-{U4}")
+
+# ================= C. 回复引擎行为 =================
+print("\n--- C. 回复引擎 ---")
+class FakeService:
+    myid = "777"
+    def __init__(self): self.sent = []
+    def send_text(self, chat_id, to_user_id, content):
+        self.sent.append((chat_id, to_user_id, content)); return True, ""
+fake = FakeService(); app.ENGINE.service = fake; eng = app.ENGINE
+NOW = int(time.time() * 1000)
+
+def raw(cid, sender, text, item_id="", ts=None, mid=None, nick="买家", img=None):
+    content = ({"contentType": 2, "image": {"pics": [{"url": img}]}} if img
+               else {"contentType": 1, "text": {"text": text}})
+    return {"1": {"2": f"{cid}@goofish", "5": ts or NOW, "3": mid,
+                  "10": {"senderUserId": f"{sender}@goofish", "senderNick": nick,
+                         "reminderContent": "[图片]" if img else text,
+                         "reminderUrl": f"https://x?itemId={item_id}&y=1" if item_id else ""},
+                  "6": {"3": {"5": json.dumps(content, ensure_ascii=False)}}}}
+
+def rows_of(chat):
+    cc = app.db()
+    conv = cc.execute("SELECT * FROM conversations WHERE chat_id=?", (chat,)).fetchone()
+    out = [dict(x) for x in cc.execute(
+        "SELECT direction,source,status,hold_reason,content,msg_type FROM messages "
+        "WHERE conversation_id=? ORDER BY created_at,id", (conv["id"],))] if conv else []
+    cc.close(); return (dict(conv) if conv else None), out
+
+# 商品关联 + FAQ 自动回复
+item2 = f"XY2-{U4}"
+cc = app.db(); pid2 = uuid.uuid4().hex[:16]
+cc.execute("""INSERT INTO products (id,sku,name,category,description,public_note,sell_price,
+ xianyu_item_id,status,created_at,updated_at) VALUES (?,?,'引擎测试卡','宝可梦','日版','附小票',88.0,?,
+ 'available',?,?)""", (pid2, f"ENG-{U4}", item2, app.now_iso(), app.now_iso()))
+cc.commit(); cc.close()
+chatA = f"ENG-A-{U4}"
+eng.on_message(raw(chatA, "buyerA", "请问这是在日本购买的吗？有小票吗？", item_id=item2, mid="mA"), "777")
+convA, _ = rows_of(chatA)
+check("引擎：会话建立并自动关联商品", convA and convA["product_id"] == pid2)
+eng.reply(convA["id"]); time.sleep(0.1)
+_, rA = rows_of(chatA)
+outs = [x for x in rA if x["direction"] == "out"]
+check("引擎：FAQ 自动发送（in=auto_sent, out=sent）",
+      len(fake.sent) == 1 and outs and outs[-1]["source"] == "faq" and outs[-1]["status"] == "sent"
+      and any(x["status"] == "auto_sent" for x in rA if x["direction"] == "in"), str(rA))
+check("引擎：重复推送去重",
+      eng.on_message(raw(chatA, "buyerA", "请问这是在日本购买的吗？有小票吗？", item_id=item2, mid="mA"), "777") is None)
+n1 = len(fake.sent); eng.reply(convA["id"])
+check("引擎：认领防双发（重复 reply 只发一次）", len(fake.sent) == n1)
+
+def hold_case(chat, text, kw, img=None):
+    eng.on_message(raw(chat, "b-" + chat, text, mid="m-" + chat, img=img), "777")
+    conv, _ = rows_of(chat); eng.reply(conv["id"])
+    _, rr = rows_of(chat)
+    return rr[-1]["status"] == "hold" and kw in (rr[-1]["hold_reason"] or ""), rr[-1]
+
+ok, last = hold_case(f"ENG-B-{U4}", "能退款吗？", "退款")
+check("引擎：敏感词转人工", ok, str(last))
+ok, last = hold_case(f"ENG-C-{U4}", "能便宜点吗", "议价")
+check("引擎：砍价转人工", ok, str(last))
+ok, last = hold_case(f"ENG-D-{U4}", "", "图片", img="http://i/1.jpg")
+check("引擎：图片转人工", ok and last["msg_type"] == "image", str(last))
+
+n_before = len(rows_of(chatA)[1])
+eng.on_message(raw(chatA, "777", fake.sent[-1][2], mid="mEcho", nick="卖家"), "777")
+check("引擎：发送回显合并不重复", len(rows_of(chatA)[1]) == n_before)
+eng.on_message(raw(chatA, "777", "我在手机闲鱼上回你", mid="mPhone", nick="卖家"), "777")
+_, rA2 = rows_of(chatA)
+check("引擎：卖家手机回复记为 self/skipped",
+      rA2[-1]["source"] == "self" and rA2[-1]["status"] == "skipped" and rA2[-1]["direction"] == "out")
+
+chatE = f"ENG-E-{U4}"
+eng.on_message(raw(chatE, "buyerE", "在吗", mid="mE"), "777")
+convE, _ = rows_of(chatE)
+cc = app.db(); cc.execute("UPDATE conversations SET mode='manual' WHERE id=?", (convE["id"],)); cc.commit(); cc.close()
+eng.reply(convE["id"])
+_, rE = rows_of(chatE)
+check("引擎：接管模式 → manual", rE[-1]["status"] == "manual")
+cc = app.db(); cc.execute("INSERT OR REPLACE INTO settings VALUES('auto_reply_enabled','0')"); cc.commit(); cc.close()
+chatF = f"ENG-F-{U4}"
+eng.on_message(raw(chatF, "buyerF", "你好", mid="mF"), "777")
+convF, _ = rows_of(chatF); eng.reply(convF["id"])
+_, rF = rows_of(chatF)
+check("引擎：总开关关闭 → manual", rF[-1]["status"] == "manual")
+cc = app.db(); cc.execute("INSERT OR REPLACE INTO settings VALUES('auto_reply_enabled','1')"); cc.commit(); cc.close()
+
+eng.on_message({"1": {"2": f"ENG-G-{U4}@goofish", "5": NOW, "3": "mG",
+                      "6": {"3": {"2": "[我已拍下，待付款]", "1": {"1": "b@goofish"}}}}}, "777")
+_, rG = rows_of(f"ENG-G-{U4}")
+check("引擎：交易卡片只记录不回复",
+      rG and rG[-1]["msg_type"] == "card" and rG[-1]["status"] == "skipped" and rG[-1]["source"] == "system")
+
+check("引擎：AI 决策宽容解析",
+      app.parse_decision('```json\n{"action":"reply","reply":"在的","reason":""}\n```')["reply"] == "在的" and
+      app.parse_decision('前言{"action":"hold","reply":"","reason":"砍价"}后语')["action"] == "hold" and
+      app.parse_decision("纯文本回复")["action"] == "reply" and
+      app.parse_decision('{"action":"reply","reply":""}')['action'] == "hold")
+
+cc = app.db()
+cc.execute("INSERT OR REPLACE INTO settings VALUES('ai_provider','openai')")
+cc.execute("INSERT OR REPLACE INTO settings VALUES('ai_base_url','http://127.0.0.1:1/v1')")  # 必拒连
+cc.commit(); cc.close()
+n_sent = len(fake.sent)
+chatH = f"ENG-H-{U4}"
+eng.on_message(raw(chatH, "buyerH", "这张卡什么版本", mid="mH"), "777")
+convH, _ = rows_of(chatH); eng.reply(convH["id"])
+_, rH = rows_of(chatH)
+check("引擎：AI 不可用且弱匹配 → 转人工",
+      rH[-1]["status"] == "hold" and "AI 不可用" in rH[-1]["hold_reason"] and len(fake.sent) == n_sent, str(rH[-1]))
+chatI = f"ENG-I-{U4}"
+eng.on_message(raw(chatI, "buyerI", "有小票吗", mid="mI"), "777")
+convI, _ = rows_of(chatI); eng.reply(convI["id"])
+_, rI = rows_of(chatI)
+outsI = [x for x in rI if x["direction"] == "out"]
+check("引擎：AI 不可用但强匹配 → FAQ 兜底发送",
+      outsI and outsI[-1]["source"] == "faq" and outsI[-1]["status"] == "sent" and len(fake.sent) == n_sent + 1,
+      str(rI))
+cc = app.db()
+cc.execute("INSERT OR REPLACE INTO settings VALUES('ai_provider','faq')")
+cc.commit(); cc.close()
 
 print(f"\n结果：{passed} 通过，{failed} 失败")
 raise SystemExit(1 if failed else 0)

@@ -1,45 +1,54 @@
 #!/usr/bin/env python3
-"""Japan Card Photo Delivery — MVP V0.1 (zero-dependency, local only).
+"""Japan Card · 闲鱼 AI 客服 V0.2（零依赖，仅本机使用）。
 
 Run:  python3 app.py            -> http://127.0.0.1:8765
 Env:  JCD_PORT, JCD_DATA_DIR, JCD_MAX_IMAGE_MB
-Only the seller's own product/order/photo data is managed here.
-No Xianyu login, scraping, automation or auto-sending of any kind.
+
+V0.1（照片交付管理）→ V0.2（AI 自动回复）：
+- 闲鱼没有官方 API，自动发货不现实；改为逆向协议 + Cookie 直连闲鱼 IM
+  （mtop 取 token + WebSocket 长连接收发消息，协议层见 xy_proto.py）。
+- 后台线程收买家消息 → 组装上下文（商品资料 + 会话历史 + FAQ）→ AI 决策：
+  有把握自动发送；拿不准（退款/真伪/争议/砍价/图片/语音）标记「待人工」。
+- 商品库、照片、FAQ 成为 AI 客服的知识库（只有公开字段进 AI 上下文，
+  购买价/内部备注绝不外发）。
+- 订单/交付（ZIP）流程移除；订单数据表保留在旧库中不再使用。
 """
-import io, json, os, re, sqlite3, sys, urllib.request, uuid, zipfile
+import hashlib
+import io
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import urllib.request
+import uuid
+import zipfile
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, quote
 
+import xy_proto as xy
+
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("JCD_DATA_DIR", BASE / "data"))
 DB_PATH = DATA / "database" / "app.db"
 PRODUCTS_DIR = DATA / "products"
-DELIVERIES_DIR = DATA / "deliveries"
 BACKUPS_DIR = DATA / "backups"
 MAX_IMAGE = int(os.environ.get("JCD_MAX_IMAGE_MB", "15")) * 1024 * 1024
 JST = timezone(timedelta(hours=9))
 IMAGE_TYPES = {"front", "back", "detail", "other", "receipt"}
 CATEGORIES = {"宝可梦", "游戏王", "明星卡", "球星卡", "其他"}
 PRODUCT_STATUS = {"available", "sold", "paused", "archived"}
-ORDER_STATUS = {"pending", "ready", "generated", "sent", "completed",
-                "cancelled", "refunding", "refunded", "exception"}
-# allowed manual transitions (mark-sent / mark-completed handled separately too)
-TRANSITIONS = {
-    "pending": {"ready", "cancelled", "exception", "refunding"},
-    "ready": {"pending", "cancelled", "exception", "refunding"},
-    "generated": {"ready", "cancelled", "exception", "refunding"},
-    "sent": {"exception", "refunding"},
-    "completed": {"exception", "refunding"},
-    "cancelled": {"pending"},
-    "refunding": {"refunded", "exception", "ready"},
-    "refunded": set(),
-    "exception": {"pending", "ready", "cancelled", "refunding"},
-}
-DEFAULT_TEMPLATE = ("您好，您购买的卡片资料已经整理完成。\n\n附件包含：\n"
-                    "1. 卡片正面照片\n2. 卡片背面照片\n3. 卡片细节照片\n"
-                    "4. 日本购买小票照片\n\n请查收。")
+CONV_MODES = {"auto", "manual"}
+# 需要人工关注的消息状态（会话红/蓝点计数用）
+ATTENTION_STATUSES = ("hold", "manual", "pending")
+# 命中即转人工（不经 AI）
+SENSITIVE = ["退款", "退货", "赔偿", "真伪", "假货", "争议", "投诉", "举报"]
+BARGAIN = ["刀", "便宜", "优惠", "最低", "包邮", "少点", "降价", "能少"]
+HISTORY_LIMIT = 10          # 进 AI 上下文的历史条数
 DEFAULT_FAQ = [
     ("这是日本购买的吗？", "您好，是的，这张卡是在日本购买的。", "购买"),
     ("有购买小票吗？", "您好，可以提供对应的日本购买小票照片，下单后会和卡片照片一起发给您。", "小票"),
@@ -47,11 +56,25 @@ DEFAULT_FAQ = [
     ("商品什么时候交付？", "您好，我确认好照片后会尽快发给您，具体以实际处理进度为准。", "交付"),
     ("可以确认商品细节吗？", "您好，可以的，请告诉我您想确认的具体位置，我拍给您看。", "照片"),
 ]
-SENSITIVE = ["退款", "退货", "赔偿", "真伪", "假货", "争议", "投诉", "举报"]
 
 
 def now_iso():
     return datetime.now(JST).isoformat(timespec="seconds")
+
+
+def ts_iso(ms):
+    """消息时间戳（毫秒）→ JST ISO；无效则用当前时间。"""
+    if not ms:
+        return now_iso()
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000, JST).isoformat(timespec="seconds")
+    except Exception:
+        return now_iso()
+
+
+def trunc(s, n=120):
+    s = str(s or "")
+    return s if len(s) <= n else s[:n] + "…"
 
 
 def uid():
@@ -67,8 +90,8 @@ def db():
 
 
 def init_db():
-    for d in (PRODUCTS_DIR, DELIVERIES_DIR, BACKUPS_DIR):
-        d.mkdir(parents=True, exist_ok=True)
+    PRODUCTS_DIR.mkdir(parents=True, exist_ok=True)
+    BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
     c = db()
     c.executescript("""
     CREATE TABLE IF NOT EXISTS products(
@@ -76,25 +99,34 @@ def init_db():
       category TEXT NOT NULL, description TEXT, purchase_price REAL,
       purchase_date TEXT, purchase_location TEXT,
       status TEXT NOT NULL DEFAULT 'available', internal_note TEXT,
-      public_note TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      public_note TEXT, xianyu_item_id TEXT, sell_price REAL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS product_images(
       id TEXT PRIMARY KEY, product_id TEXT NOT NULL REFERENCES products(id),
       file_name TEXT NOT NULL, storage_path TEXT NOT NULL, image_type TEXT NOT NULL,
       display_order INTEGER DEFAULT 0, file_size INTEGER, mime_type TEXT,
       created_at TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS orders(
-      id TEXT PRIMARY KEY, xianyu_order_no TEXT NOT NULL UNIQUE,
-      product_id TEXT NOT NULL REFERENCES products(id),
-      product_sku_snapshot TEXT NOT NULL, product_name_snapshot TEXT NOT NULL,
-      buyer_note TEXT, order_amount REAL, order_time TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending', internal_note TEXT,
-      sent_at TEXT, completed_at TEXT,
+    CREATE TABLE IF NOT EXISTS conversations(
+      id TEXT PRIMARY KEY, chat_id TEXT NOT NULL UNIQUE,
+      buyer_id TEXT, buyer_nick TEXT, item_id TEXT,
+      product_id TEXT REFERENCES products(id),
+      last_message TEXT, last_sender TEXT, last_message_at TEXT,
+      mode TEXT NOT NULL DEFAULT 'auto',
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS deliveries(
-      id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id),
-      zip_path TEXT, manifest_json TEXT, generated_at TEXT,
-      sent_at TEXT, completed_at TEXT,
-      status TEXT NOT NULL DEFAULT 'not_generated', created_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS messages(
+      id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id),
+      direction TEXT NOT NULL,               -- in | out
+      source TEXT NOT NULL,                  -- buyer|self|ai|faq|human|system
+      sender_id TEXT, sender_nick TEXT, content TEXT,
+      msg_type TEXT NOT NULL DEFAULT 'text', -- text|image|voice|card
+      dedup_key TEXT UNIQUE,                 -- in:<推送ID或哈希> / out:<本地ID>
+      status TEXT NOT NULL DEFAULT 'pending',
+      -- in:  pending → processing → auto_sent|hold|manual|resolved|skipped
+      -- out: sending|sent|failed|skipped
+      hold_reason TEXT,
+      created_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_conv_recent ON conversations(last_message_at);
     CREATE TABLE IF NOT EXISTS faq(
       id TEXT PRIMARY KEY, question TEXT NOT NULL, answer TEXT NOT NULL,
       category TEXT, enabled INTEGER NOT NULL DEFAULT 1,
@@ -104,15 +136,22 @@ def init_db():
       action TEXT NOT NULL, details_json TEXT, created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
     """)
+    # 旧库迁移：products 补新列（V0.1 的 orders/deliveries 表留着不再使用）
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(products)")}
+    if cols and "xianyu_item_id" not in cols:
+        c.execute("ALTER TABLE products ADD COLUMN xianyu_item_id TEXT")
+    if cols and "sell_price" not in cols:
+        c.execute("ALTER TABLE products ADD COLUMN sell_price REAL")
     if c.execute("SELECT COUNT(*) FROM faq").fetchone()[0] == 0:
         for q, a, cat in DEFAULT_FAQ:
-            c.execute("INSERT INTO faq VALUES(?,?,?,?,1,?,?)",
-                      (uid(), q, a, cat, now_iso(), now_iso()))
+            c.execute("INSERT INTO faq (id,question,answer,category,enabled,created_at,updated_at)"
+                      " VALUES(?,?,?,?,1,?,?)", (uid(), q, a, cat, now_iso(), now_iso()))
     defaults = {
-        "delivery_template": DEFAULT_TEMPLATE,
-        "ai_provider": "openai",  # openai-compatible (incl. local model) | ollama | faq
+        "ai_provider": "openai",  # openai 兼容(含本地模型) | ollama | faq
         "ai_base_url": "http://127.0.0.1:12345/v1",
         "ai_model": "", "ai_api_key": "", "ai_tone": "自然、礼貌、简短",
+        "xy_cookie": "", "xy_device_id": "",
+        "auto_reply_enabled": "1", "auto_debounce_sec": "6",
     }
     for k, v in defaults.items():
         c.execute("INSERT OR IGNORE INTO settings VALUES(?,?)", (k, v))
@@ -141,26 +180,6 @@ def product_with_images(c, p):
                      (p["id"],)).fetchall()
     d["images"] = [row_dict(i) for i in imgs]
     return d
-
-
-def completeness(c, product_id):
-    imgs = c.execute("SELECT * FROM product_images WHERE product_id=? "
-                     "ORDER BY display_order,created_at", (product_id,)).fetchall()
-    types = [i["image_type"] for i in imgs]
-    checks = {
-        "card_photo": any(t != "receipt" for t in types),
-        "front": "front" in types, "back": "back" in types,
-        "detail": "detail" in types, "receipt": "receipt" in types,
-    }
-    missing = []
-    if not checks["card_photo"]: missing.append("卡片照片")
-    if not checks["front"]: missing.append("正面照片")
-    if not checks["receipt"]: missing.append("日本购买小票")
-    return imgs, checks, missing
-
-
-def safe_name(s):
-    return re.sub(r"[^\w\-]+", "_", str(s), flags=re.UNICODE).strip("_") or "order"
 
 
 def detect_image(data):
@@ -192,6 +211,595 @@ def parse_multipart(body, content_type):
             fields[name_m.group(1)] = data.decode("utf-8", "replace")
     return fields, files
 
+
+# ---------------------------------------------------------------- AI（模块级，供引擎与接口共用）
+
+def call_ai(s, provider, prompt):
+    base = (s.get("ai_base_url") or "").rstrip("/")
+    model = s.get("ai_model") or ""
+    if provider == "ollama":
+        url = (base or "http://127.0.0.1:11434") + "/api/chat"
+        payload = {"model": model or "qwen2.5", "stream": False,
+                   "messages": [{"role": "user", "content": prompt}]}
+        headers = {"Content-Type": "application/json"}
+        parse = lambda d: d["message"]["content"].strip()
+    else:  # OpenAI 兼容接口（含卖家本地模型）
+        url = (base or "http://127.0.0.1:12345/v1") + "/chat/completions"
+        payload = {"model": model or "local-model", "temperature": 0.3,
+                   "messages": [{"role": "user", "content": prompt}]}
+        headers = {"Content-Type": "application/json"}
+        if s.get("ai_api_key"):
+            headers["Authorization"] = "Bearer " + s["ai_api_key"]
+        parse = lambda d: d["choices"][0]["message"]["content"].strip()
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return parse(json.loads(resp.read()))
+
+
+def faq_match(c, message, min_score=1, limit=3):
+    """FAQ 二元语法匹配。min_score=1 供 AI prompt 参考；
+    AI 不可用时的兜底自动发送建议用 min_score=2，避免答非所问。"""
+    rows = c.execute("SELECT * FROM faq WHERE enabled=1").fetchall()
+    def score(r):
+        text = r["question"]
+        grams = {text[i:i+2] for i in range(len(text) - 1)}
+        return sum(1 for g in grams if g in message)
+    scored = [(score(r), r) for r in rows]
+    scored = [(s, r) for s, r in scored if s >= min_score]
+    scored.sort(key=lambda x: -x[0])
+    return [r for _, r in scored[:limit]]
+
+
+def faq_strong(rows, message, min_score=2):
+    """从已匹配的 FAQ 里挑「强匹配」（score≥min_score）的第一条，供兜底自动发送。"""
+    def score(r):
+        text = r["question"]
+        grams = {text[i:i+2] for i in range(len(text) - 1)}
+        return sum(1 for g in grams if g in message)
+    best = [r for r in rows if score(r) >= min_score]
+    best.sort(key=score, reverse=True)
+    return best[0] if best else None
+
+
+def parse_decision(raw):
+    """AI 输出 → {action, reply, reason}。宽容解析：JSON / 代码块 / 纯文本。"""
+    raw = (raw or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*", "", raw)
+    raw = re.sub(r"\s*```$", "", raw).strip()
+    obj = None
+    for candidate in (raw,):
+        try:
+            obj = json.loads(candidate)
+        except Exception:
+            m = re.search(r"\{.*\}", candidate, re.S)
+            if m:
+                try:
+                    obj = json.loads(m.group(0))
+                except Exception:
+                    obj = None
+    if not isinstance(obj, dict):
+        return {"action": "reply", "reply": raw, "reason": ""}
+    action = str(obj.get("action", "")).strip().lower()
+    reply = str(obj.get("reply") or "").strip()
+    reason = str(obj.get("reason") or "").strip()
+    if action not in ("reply", "hold"):
+        action = "reply" if reply else "hold"
+    if action == "reply" and not reply:
+        action, reason = "hold", (reason or "AI 返回空回复")
+    if action == "hold":
+        reply = ""
+    return {"action": action, "reply": reply, "reason": reason}
+
+
+# ---------------------------------------------------------------- 回复引擎
+
+class ReplyEngine:
+    """买家消息 → 落库去重 → 防抖 → 规则/AI 决策 → 自动发送或排队待人工。
+
+    on_message 由闲鱼服务接收线程调用；reply 由防抖定时器线程调用；
+    两个线程都通过独立的 sqlite 连接访问数据库。
+    """
+
+    def __init__(self, service=None):
+        self.service = service
+        self._timers = {}
+        self._tlock = threading.Lock()
+
+    # ---- 消息入口（服务接收线程）----
+    def on_message(self, message, myid):
+        parsed = xy.parse_chat_message(message, myid)
+        if not parsed:
+            return None
+        ids = parsed["dedup_ids"]
+        dedup = ids[0] if ids else hashlib.md5(
+            f"{parsed['chat_id']}|{parsed['sender_id']}|{parsed['ts_ms']}|{parsed['text']}"
+            .encode("utf-8")).hexdigest()
+        dedup = "in:" + str(dedup)
+        c = db()
+        try:
+            if c.execute("SELECT 1 FROM messages WHERE dedup_key=?", (dedup,)).fetchone():
+                return None  # 重连补推的重复消息
+            conv = self._upsert_conversation(c, parsed)
+            cid = conv["id"]
+            ts = ts_iso(parsed["ts_ms"])
+
+            if parsed["is_self"]:
+                # 卖家侧回显：优先合并进本系统刚发出的回复（避免重复气泡）
+                matched = c.execute(
+                    "SELECT id FROM messages WHERE conversation_id=? AND direction='out' "
+                    "AND content=? AND status IN ('sending','sent') AND dedup_key LIKE 'out:%' "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (cid, parsed["text"])).fetchone()
+                if matched:
+                    c.execute("UPDATE messages SET dedup_key=? WHERE id=?", (dedup, matched["id"]))
+                    self._touch_conversation(c, cid, parsed, ts)
+                    c.commit()
+                    return cid
+
+            direction = "out" if parsed["is_self"] else "in"
+            if direction == "in":
+                source = "system" if (parsed["is_robot"] or parsed["is_tip"]
+                                      or parsed["msg_type"] == "card") else "buyer"
+                status = "skipped" if source == "system" else "pending"
+            else:
+                source, status = "self", "skipped"
+            mid = uid()
+            c.execute("""INSERT INTO messages
+                (id,conversation_id,direction,source,sender_id,sender_nick,content,
+                 msg_type,dedup_key,status,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                      (mid, cid, direction, source, parsed["sender_id"] or None,
+                       parsed["sender_nick"] or None, parsed["text"], parsed["msg_type"],
+                       dedup, status, ts))
+            # 会话字段：买家昵称/商品ID 只补空，商品关联每条消息重试
+            self._touch_conversation(c, cid, parsed, ts, fill_identity=True)
+            c.commit()
+            if source == "buyer":
+                log(c, "conversation", cid, "message_in",
+                    {"text": trunc(parsed["text"], 60), "from": parsed["sender_nick"]})
+                c.commit()
+                self._schedule(cid)
+            return cid
+        finally:
+            c.close()
+
+    def _upsert_conversation(self, c, parsed):
+        row = c.execute("SELECT * FROM conversations WHERE chat_id=?",
+                        (parsed["chat_id"],)).fetchone()
+        if row:
+            return row
+        cid, t = uid(), now_iso()
+        c.execute("""INSERT INTO conversations
+            (id,chat_id,buyer_id,buyer_nick,item_id,mode,created_at,updated_at)
+            VALUES(?,?,?,?,?,'auto',?,?)""",
+                  (cid, parsed["chat_id"], parsed["sender_id"] or None,
+                   parsed["sender_nick"] or None, parsed["item_id"] or None, t, t))
+        return c.execute("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone()
+
+    def _touch_conversation(self, c, cid, parsed, ts, fill_identity=False):
+        if fill_identity:
+            c.execute("""UPDATE conversations SET
+                buyer_nick=COALESCE(NULLIF(buyer_nick,''),?),
+                buyer_id=COALESCE(NULLIF(buyer_id,''),?),
+                item_id=COALESCE(NULLIF(item_id,''),?),
+                updated_at=? WHERE id=?""",
+                      (parsed["sender_nick"] or None, parsed["sender_id"] or None,
+                       parsed["item_id"] or None, ts, cid))
+        c.execute("""UPDATE conversations SET last_message=?,last_sender=?,last_message_at=?,
+            updated_at=? WHERE id=?""",
+                  (trunc(parsed["text"], 200), parsed["sender_nick"] or ("卖家" if parsed["is_self"] else "买家"),
+                   ts, ts, cid))
+        # item_id → 商品自动关联（卖家事后补录商品 ID 也能挂上）
+        row = c.execute("SELECT item_id,product_id FROM conversations WHERE id=?", (cid,)).fetchone()
+        item_id = row["item_id"] or parsed["item_id"]
+        if item_id and not row["product_id"]:
+            prod = c.execute("SELECT id FROM products WHERE xianyu_item_id=? LIMIT 1",
+                             (str(item_id),)).fetchone()
+            if prod:
+                c.execute("UPDATE conversations SET product_id=? WHERE id=?", (prod["id"], cid))
+
+    def _schedule(self, cid):
+        c = db()
+        try:
+            s = get_settings(c)
+        finally:
+            c.close()
+        try:
+            delay = max(0.0, min(120.0, float(s.get("auto_debounce_sec", "6"))))
+        except Exception:
+            delay = 6.0
+        with self._tlock:
+            old = self._timers.pop(cid, None)
+            if old:
+                old.cancel()
+            t = threading.Timer(delay if delay > 0 else 0.05, self.safe_reply, args=(cid,))
+            t.daemon = True
+            self._timers[cid] = t
+            t.start()
+
+    def safe_reply(self, cid):
+        try:
+            self.reply(cid)
+        except Exception as e:
+            print(f"[引擎] 自动回复失败 conv={cid}: {e!r}", file=sys.stderr)
+
+    # ---- 决策与发送（定时器线程）----
+    def reply(self, cid):
+        c = db()
+        try:
+            conv = c.execute("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone()
+            if not conv:
+                return
+            # 原子认领：pending → processing。防抖定时器与其他调用并发时，
+            # 只有一边能认领到消息，避免同一条消息被回复两次。
+            cur = c.execute("UPDATE messages SET status='processing' "
+                            "WHERE conversation_id=? AND direction='in' AND status='pending'",
+                            (cid,))
+            c.commit()
+            if cur.rowcount == 0:
+                return
+            pending = c.execute(
+                "SELECT * FROM messages WHERE conversation_id=? AND direction='in' "
+                "AND status='processing' ORDER BY created_at, id", (cid,)).fetchall()
+            if not pending:
+                return
+            s = get_settings(c)
+            if conv["mode"] == "manual" or s.get("auto_reply_enabled", "1") != "1":
+                for m in pending:
+                    c.execute("UPDATE messages SET status='manual' WHERE id=?", (m["id"],))
+                c.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now_iso(), cid))
+                c.commit()
+                return
+            texts = [(m["msg_type"], m["content"] or "") for m in pending]
+            reason = self._rule_hold(texts)
+            if reason:
+                for m in pending:
+                    c.execute("UPDATE messages SET status='hold',hold_reason=? WHERE id=?",
+                              (reason, m["id"]))
+                log(c, "conversation", cid, "hold", {"reason": reason})
+                c.commit()
+                return
+            product = None
+            if conv["product_id"]:
+                product = c.execute("SELECT * FROM products WHERE id=?",
+                                    (conv["product_id"],)).fetchone()
+            history = self._history(c, cid)
+            faq = faq_match(c, texts[-1][1])
+            decision = self._ask(s, product, history, faq, texts)
+            if decision["action"] == "reply" and decision["reply"]:
+                self._send_reply(c, conv, pending, decision)
+            else:
+                reason = decision.get("reason") or "AI 拿不准"
+                for m in pending:
+                    c.execute("UPDATE messages SET status='hold',hold_reason=? WHERE id=?",
+                              (reason, m["id"]))
+                log(c, "conversation", cid, "hold", {"reason": reason, "source": "ai"})
+                c.commit()
+        except Exception:
+            # 认领后失败：退回 pending，等下次防抖/人工处理，避免消息卡死
+            try:
+                c.execute("UPDATE messages SET status='pending' WHERE conversation_id=? "
+                          "AND direction='in' AND status='processing'", (cid,))
+                c.commit()
+            except Exception:
+                pass
+            raise
+        finally:
+            c.close()
+
+    @staticmethod
+    def _rule_hold(texts):
+        for typ, text in texts:
+            if typ == "image":
+                return "买家发来图片，需要人工查看"
+            if typ == "voice":
+                return "买家发来语音，需要人工收听"
+        joined = " ".join(t for _, t in texts)
+        for k in SENSITIVE:
+            if k in joined:
+                return f"提到「{k}」，涉及退款/真伪/争议，建议人工判断"
+        for k in BARGAIN:
+            if k in joined:
+                return f"买家在议价（「{k}」），让利于人工"
+        return None
+
+    @staticmethod
+    def _history(c, cid):
+        rows = c.execute("SELECT direction,source,content FROM messages "
+                         "WHERE conversation_id=? AND msg_type!='card' "
+                         "ORDER BY created_at, id DESC LIMIT ?",
+                         (cid, HISTORY_LIMIT)).fetchall()
+        out = []
+        for r in reversed(rows):
+            who = "买家" if (r["direction"] == "in" and r["source"] == "buyer") else "卖家"
+            out.append(f"[{who}] {trunc(r['content'], 120)}")
+        return "\n".join(out)
+
+    def _ask(self, s, product, history, faq, texts):
+        provider = s.get("ai_provider", "faq")
+        if provider in ("openai", "ollama"):
+            prompt = self._prompt(product, history, faq, texts, s.get("ai_tone", ""))
+            try:
+                raw = call_ai(s, provider, prompt)
+                d = parse_decision(raw)
+                d["source"] = "ai"
+                return d
+            except Exception as e:
+                print("[引擎] AI 不可用，FAQ 兜底:", repr(e), file=sys.stderr)
+        strong = faq_strong(faq, texts[-1][1])
+        if strong:
+            return {"action": "reply", "reply": strong["answer"], "reason": "", "source": "faq"}
+        return {"action": "hold", "reply": "",
+                "reason": "AI 不可用且无匹配 FAQ", "source": "faq"}
+
+    @staticmethod
+    def _prompt(product, history, faq, texts, tone):
+        public = "（本会话未关联商品，买家可能在问任意在售卡片）"
+        if product:
+            lines = [f"商品名称：{product['name']}", f"分类：{product['category']}"]
+            if product["description"]:
+                lines.append(f"描述：{product['description']}")
+            if product["public_note"]:
+                lines.append(f"公开备注：{product['public_note']}")
+            if product["sell_price"] is not None:
+                lines.append(f"在售价格：{product['sell_price']}元")
+            public = "\n".join(lines)
+        faq_txt = "\n".join(f"问：{r['question']}\n答：{r['answer']}" for r in faq) or "无"
+        buyer_txt = "\n".join(t for _, t in texts if t) or "[图片]"
+        return (
+            "你是闲鱼卖家「日本卡片代购」的中文客服助手。语气："
+            f"{tone or '自然、礼貌、简短'}。\n"
+            "买家的消息通过闲鱼聊天发来，你的回复将直接发送给买家。\n\n"
+            "规则：\n"
+            "1. 只使用下面给出的商品资料、FAQ 与会话历史；不编造成色、发货时间或售后承诺。\n"
+            "2. 资料里没有的信息、买家砍价、退款/真伪/争议话题 → action=hold 并写明原因。\n"
+            "3. 不透露购买成本、利润与内部备注。\n"
+            "4. 口语化中文，1~3 句，不用 markdown 符号，不复读买家的话。\n"
+            "5. 买家只是打招呼（在吗/你好）→ 简短自然回应即可。\n\n"
+            f"关联商品资料：\n{public}\n\n"
+            f"会话历史（旧→新，[买家]/[卖家]）：\n{history or '无'}\n\n"
+            f"FAQ 参考：\n{faq_txt}\n\n"
+            f"买家最新消息：\n{buyer_txt}\n\n"
+            '只输出一个 JSON（不要代码块）：'
+            '{"action":"reply 或 hold","reply":"发给买家的话，hold 时为空字符串",'
+            '"reason":"hold 的原因，reply 时为空字符串"}')
+
+    def _send_reply(self, c, conv, pending, decision):
+        """先落库（sending）再发送，保证闲鱼回显能合并进这条记录。"""
+        cid = conv["id"]
+        out_id = uid()
+        source = "ai" if decision.get("source") == "ai" else "faq"
+        myid = getattr(self.service, "myid", "") or None
+        c.execute("""INSERT INTO messages
+            (id,conversation_id,direction,source,sender_id,sender_nick,content,
+             msg_type,dedup_key,status,created_at)
+            VALUES(?,?,'out',?,?,?,?, 'text',?,'sending',?)""",
+                  (out_id, cid, source, myid, "卖家",
+                   decision["reply"], "out:" + out_id, now_iso()))
+        c.commit()
+        time.sleep(0.4)  # 连续发送之间略作间隔
+        if self.service:
+            ok, err = self.service.send_text(conv["chat_id"], conv["buyer_id"], decision["reply"])
+        else:
+            ok, err = False, "无连接服务"
+        if ok:
+            c.execute("UPDATE messages SET status='sent' WHERE id=?", (out_id,))
+            for m in pending:
+                c.execute("UPDATE messages SET status='auto_sent' WHERE id=?", (m["id"],))
+            log(c, "conversation", cid, "auto_reply",
+                {"source": source, "reply": trunc(decision["reply"], 80)})
+        else:
+            c.execute("UPDATE messages SET status='failed' WHERE id=?", (out_id,))
+            for m in pending:
+                c.execute("UPDATE messages SET status='hold',hold_reason=? WHERE id=?",
+                          ("发送失败：" + str(err), m["id"]))
+            log(c, "conversation", cid, "send_failed", {"error": str(err)})
+        c.execute("""UPDATE conversations SET last_message=?,last_sender='卖家',
+            last_message_at=?,updated_at=? WHERE id=?""",
+                  (trunc(decision["reply"], 200), now_iso(), now_iso(), cid))
+        c.commit()
+
+
+# ---------------------------------------------------------------- 闲鱼连接服务
+
+class XianyuService:
+    """后台线程：mtop 取 token → WebSocket 注册 → 收消息 → 心跳 → 断线重连。"""
+
+    def __init__(self, engine):
+        self.engine = engine
+        self.ws = None
+        self.myid = ""
+        self._thread = None
+        self._stop = threading.Event()
+        self._slock = threading.Lock()
+        self._st = {"connected": False, "cookie_state": "missing", "myid": "",
+                    "device_id": "", "last_error": "", "connected_at": None,
+                    "last_event_at": None, "last_event": ""}
+
+    def status(self):
+        with self._slock:
+            return dict(self._st)
+
+    def _set(self, **kw):
+        with self._slock:
+            self._st.update(kw)
+
+    def start(self):
+        with self._slock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop = threading.Event()
+            self._thread = threading.Thread(target=self._loop, args=(self._stop,),
+                                            daemon=True, name="xianyu")
+            self._thread.start()
+
+    def stop(self):
+        with self._slock:
+            self._stop.set()
+            th, ws = self._thread, self.ws
+        if ws:
+            ws.close()
+        if th and th.is_alive():
+            th.join(timeout=8)
+        self._set(connected=False)
+
+    def restart(self):
+        self.stop()
+        self.start()
+
+    # ---- 连接主循环 ----
+    def _loop(self, stop_ev):
+        backoff = 5
+        while not stop_ev.is_set():
+            c = db()
+            try:
+                s = get_settings(c)
+            finally:
+                c.close()
+            cookie = (s.get("xy_cookie") or "").strip()
+            if not cookie:
+                self._set(cookie_state="missing", connected=False,
+                          last_error="未配置闲鱼 Cookie")
+                if stop_ev.wait(10):
+                    break
+                continue
+            myid = ""
+            try:
+                myid = xy.trans_cookies(cookie).get("unb", "")
+            except Exception:
+                myid = ""
+            if not myid:
+                self._set(cookie_state="error", connected=False,
+                          last_error="Cookie 缺少 unb 字段，请从浏览器重新复制")
+                if stop_ev.wait(60):
+                    break
+                continue
+            device_id = (s.get("xy_device_id") or "").strip()
+            if not device_id:
+                device_id = xy.generate_device_id(myid)
+                c = db()
+                c.execute("INSERT OR REPLACE INTO settings VALUES('xy_device_id',?)",
+                          (device_id,))
+                c.commit(); c.close()
+            self._set(myid=myid, device_id=device_id)
+
+            res = xy.fetch_im_token(cookie, device_id)
+            if res.get("cookies") and res["cookies"] != cookie:
+                cookie = res["cookies"]
+                c = db()
+                c.execute("INSERT OR REPLACE INTO settings VALUES('xy_cookie',?)", (cookie,))
+                c.commit(); c.close()
+            if res.get("session_expired"):
+                self._set(cookie_state="expired", connected=False,
+                          last_error="Cookie 已过期（Session 失效），请重新从浏览器复制并保存")
+                if stop_ev.wait(300):
+                    break
+                continue
+            if not res.get("ok"):
+                self._set(cookie_state="error", connected=False,
+                          last_error=res.get("error") or "取 Token 失败")
+                if stop_ev.wait(min(backoff, 60)):
+                    break
+                backoff = min(backoff * 2, 60)
+                continue
+
+            ws = None
+            try:
+                ws = xy.WSClient(cookie=cookie)
+                ws.connect()
+                ws.send_text(json.dumps(xy.build_reg_frame(res["token"], device_id),
+                                        ensure_ascii=False))
+                time.sleep(1)
+                ws.send_text(json.dumps(xy.build_ackdiff_frame(), ensure_ascii=False))
+                self.ws = ws
+                self._set(connected=True, cookie_state="ok", last_error="",
+                          connected_at=now_iso(), failures=0)
+                backoff = 5
+                print(f"[闲鱼] 已连接，卖家 ID={myid}", file=sys.stderr)
+                hb = threading.Thread(target=self._heartbeat, args=(stop_ev, ws),
+                                      daemon=True, name="xianyu-hb")
+                hb.start()
+                self._recv_loop(stop_ev, ws)
+            except Exception as e:
+                print(f"[闲鱼] 连接异常: {e!r}", file=sys.stderr)
+                self._set(connected=False, last_error=f"连接异常：{e}")
+            finally:
+                self.ws = None
+                if ws:
+                    ws.close()
+            if stop_ev.is_set():
+                break
+            time.sleep(min(backoff, 60))
+            backoff = min(backoff * 2, 60)
+
+    def _heartbeat(self, stop_ev, ws):
+        while not stop_ev.is_set() and self.ws is ws:
+            stop_ev.wait(xy.HEARTBEAT_INTERVAL)
+            try:
+                ws.send_text(json.dumps(xy.build_heartbeat()))
+            except Exception:
+                return
+
+    def _recv_loop(self, stop_ev, ws):
+        while not stop_ev.is_set():
+            try:
+                frame = ws.recv_text()
+            except (xy.WSClosed, TimeoutError, OSError, ConnectionError) as e:
+                print(f"[闲鱼] 连接断开: {e!r}", file=sys.stderr)
+                self._set(connected=False, last_error=f"连接断开：{e}")
+                return
+            if not frame or not frame.strip():
+                continue
+            try:
+                data = json.loads(frame)
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            self._set(last_event_at=now_iso())
+            # 每条推送都要回 ACK，否则服务器会断开连接
+            try:
+                ws.send_text(json.dumps(xy.build_ack(data), ensure_ascii=False))
+            except Exception:
+                pass
+            if xy.is_sync_package(data):
+                for sd in (data.get("body") or {}).get("syncPushPackage", {}).get("data") or []:
+                    msg = xy.decode_sync_data(sd)
+                    if msg:
+                        self._deliver(msg)
+            elif isinstance(data.get("1"), dict):
+                self._deliver(data)
+
+    def _deliver(self, msg):
+        try:
+            self.engine.on_message(msg, self.myid)
+        except Exception as e:
+            print(f"[闲鱼] 消息处理失败: {e!r}", file=sys.stderr)
+
+    # ---- 发送（引擎线程与 HTTP 线程共用）----
+    def send_text(self, chat_id, to_user_id, content):
+        ws, st = self.ws, self.status()
+        if not ws or not st.get("connected"):
+            detail = st.get("last_error") or st.get("cookie_state") or ""
+            return False, ("闲鱼连接未就绪" + (f"（{detail}）" if detail else ""))
+        if not to_user_id:
+            return False, "会话缺少买家 ID，无法发送"
+        try:
+            ws.send_text(json.dumps(xy.build_send_text_frame(
+                chat_id, to_user_id, self.myid, content), ensure_ascii=False))
+            self._set(last_event_at=now_iso(), last_event=f"已发送 → {to_user_id}")
+            return True, ""
+        except Exception as e:
+            return False, f"发送异常：{e!r}"
+
+
+ENGINE = ReplyEngine()
+SERVICE = XianyuService(ENGINE)
+ENGINE.service = SERVICE
+
+
+# ---------------------------------------------------------------- HTTP 接口
 
 class ApiError(Exception):
     def __init__(self, status, message, code="ERROR", extra=None):
@@ -251,7 +859,7 @@ class Handler(BaseHTTPRequestHandler):
                                       "error_code": e.code, "data": e.extra})
         except BrokenPipeError:
             pass
-        except Exception as e:  # never leak stack / absolute paths to client
+        except Exception as e:  # 不把堆栈/绝对路径泄给前端
             print("ERROR", method, path, repr(e), file=sys.stderr)
             self.send_json(500, {"success": False, "message": "服务器内部错误，请查看终端日志",
                                  "error_code": "INTERNAL"})
@@ -268,24 +876,35 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data))); self.end_headers()
         self.wfile.write(data)
 
-    # ---------- API ----------
+    # ---------- API 路由 ----------
     def api(self, method, path, qs, c):
         seg = [s for s in path.split("/") if s][1:]  # drop 'api'
 
         if seg == ["dashboard"] and method == "GET":
             today = datetime.now(JST).date().isoformat()
             q = lambda sql, *a: c.execute(sql, a).fetchone()[0]
-            recent = c.execute("SELECT * FROM orders ORDER BY created_at DESC LIMIT 10").fetchall()
+            attention_sql = ("SELECT COUNT(*) FROM messages m WHERE m.conversation_id=cv.id "
+                             "AND m.status IN ('hold','manual','pending')")
+            recent = c.execute(
+                f"SELECT cv.*, p.name AS product_name, p.sku AS product_sku, "
+                f"({attention_sql}) AS attention FROM conversations cv "
+                f"LEFT JOIN products p ON p.id=cv.product_id "
+                f"ORDER BY cv.last_message_at DESC LIMIT 8").fetchall()
             return self.ok({
-                "today_orders": q("SELECT COUNT(*) FROM orders WHERE substr(order_time,1,10)=?", today),
-                "pending": q("SELECT COUNT(*) FROM orders WHERE status='pending'"),
-                "ready": q("SELECT COUNT(*) FROM orders WHERE status IN ('ready','generated')"),
-                "completed": q("SELECT COUNT(*) FROM orders WHERE status IN ('sent','completed')"),
+                "xianyu": SERVICE.status() if SERVICE else {},
+                "today_in": q("SELECT COUNT(*) FROM messages WHERE direction='in' "
+                              "AND source='buyer' AND substr(created_at,1,10)=?", today),
+                "today_auto": q("SELECT COUNT(*) FROM messages WHERE direction='out' "
+                                "AND source IN ('ai','faq') AND substr(created_at,1,10)=?", today),
+                "attention": q("SELECT COUNT(*) FROM messages WHERE status "
+                               "IN ('hold','manual','pending')"),
+                "conversations": q("SELECT COUNT(*) FROM conversations"),
                 "products": q("SELECT COUNT(*) FROM products WHERE status!='archived'"),
-                "recent_orders": [row_dict(r) for r in recent]})
+                "recent_conversations": [row_dict(r) for r in recent]})
 
         if seg == ["logs"] and method == "GET":
-            rows = c.execute("SELECT * FROM operation_logs ORDER BY created_at DESC LIMIT 200").fetchall()
+            rows = c.execute("SELECT * FROM operation_logs "
+                             "ORDER BY created_at DESC LIMIT 200").fetchall()
             return self.ok([row_dict(r) for r in rows])
 
         # ----- products -----
@@ -303,17 +922,22 @@ class Handler(BaseHTTPRequestHandler):
             b = self.read_json(); self.validate_product(b)
             if c.execute("SELECT 1 FROM products WHERE sku=?", (b["sku"].strip(),)).fetchone():
                 raise ApiError(409, "商品编号/SKU 已存在，不能重复", "SKU_DUPLICATE")
+            item = (b.get("xianyu_item_id") or "").strip() or None
+            if item and c.execute("SELECT 1 FROM products WHERE xianyu_item_id=?", (item,)).fetchone():
+                raise ApiError(409, "该闲鱼商品 ID 已关联其他商品", "ITEM_DUPLICATE")
             pid, t = uid(), now_iso()
-            c.execute("INSERT INTO products VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            c.execute("""INSERT INTO products
+                (id,sku,name,category,description,purchase_price,purchase_date,
+                 purchase_location,status,internal_note,public_note,
+                 xianyu_item_id,sell_price,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                       (pid, b["sku"].strip(), b["name"].strip(), b["category"],
                        b.get("description"), b.get("purchase_price"), b.get("purchase_date"),
                        b.get("purchase_location"), b.get("status", "available"),
-                       b.get("internal_note"), b.get("public_note"), t, t))
+                       b.get("internal_note"), b.get("public_note"),
+                       item, b.get("sell_price"), t, t))
             log(c, "product", pid, "create", {"sku": b["sku"]}); c.commit()
             return self.ok(product_with_images(c, self.get_product(c, pid)), "商品已创建", 201)
-
-        if len(seg) == 2 and seg[0] == "products" and seg[1] == "by-sku":
-            raise ApiError(404, "接口不存在")
 
         if len(seg) >= 2 and seg[0] == "products":
             pid = seg[1]
@@ -325,21 +949,28 @@ class Handler(BaseHTTPRequestHandler):
                 dup = c.execute("SELECT 1 FROM products WHERE sku=? AND id!=?",
                                 (merged["sku"].strip(), pid)).fetchone()
                 if dup: raise ApiError(409, "商品编号/SKU 已存在，不能重复", "SKU_DUPLICATE")
+                item = (merged.get("xianyu_item_id") or "").strip() or None
+                if item:
+                    dup2 = c.execute("SELECT 1 FROM products WHERE xianyu_item_id=? AND id!=?",
+                                     (item, pid)).fetchone()
+                    if dup2: raise ApiError(409, "该闲鱼商品 ID 已关联其他商品", "ITEM_DUPLICATE")
                 c.execute("""UPDATE products SET sku=?,name=?,category=?,description=?,
                     purchase_price=?,purchase_date=?,purchase_location=?,status=?,
-                    internal_note=?,public_note=?,updated_at=? WHERE id=?""",
-                    (merged["sku"].strip(), merged["name"].strip(), merged["category"],
-                     merged.get("description"), merged.get("purchase_price"),
-                     merged.get("purchase_date"), merged.get("purchase_location"),
-                     merged.get("status", "available"), merged.get("internal_note"),
-                     merged.get("public_note"), now_iso(), pid))
+                    internal_note=?,public_note=?,xianyu_item_id=?,sell_price=?,updated_at=?
+                    WHERE id=?""",
+                          (merged["sku"].strip(), merged["name"].strip(), merged["category"],
+                           merged.get("description"), merged.get("purchase_price"),
+                           merged.get("purchase_date"), merged.get("purchase_location"),
+                           merged.get("status", "available"), merged.get("internal_note"),
+                           merged.get("public_note"), item, merged.get("sell_price"),
+                           now_iso(), pid))
                 log(c, "product", pid, "update", {"fields": list(b.keys())}); c.commit()
                 return self.ok(product_with_images(c, self.get_product(c, pid)), "商品已保存")
             if len(seg) == 2 and method == "DELETE":
                 self.get_product(c, pid)
-                if c.execute("SELECT 1 FROM orders WHERE product_id=?", (pid,)).fetchone():
-                    raise ApiError(409, "该商品已有订单，不能删除，请改为归档（历史订单需保留）",
-                                   "PRODUCT_HAS_ORDERS")
+                if c.execute("SELECT 1 FROM conversations WHERE product_id=?", (pid,)).fetchone():
+                    raise ApiError(409, "该商品已关联客服会话，不能删除，请改为归档（历史会话需保留）",
+                                   "PRODUCT_HAS_CONVERSATIONS")
                 for img in c.execute("SELECT storage_path FROM product_images WHERE product_id=?", (pid,)):
                     Path(img[0]).unlink(missing_ok=True)
                 c.execute("DELETE FROM product_images WHERE product_id=?", (pid,))
@@ -376,6 +1007,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.ok(product_with_images(c, self.get_product(c, pid)),
                                f"已上传 {len(saved)} 张图片", 201)
 
+        # ----- images -----
         if len(seg) == 3 and seg[0] == "images" and seg[2] == "file" and method == "GET":
             img = c.execute("SELECT * FROM product_images WHERE id=?", (seg[1],)).fetchone()
             if not img or not Path(img["storage_path"]).is_file():
@@ -409,98 +1041,88 @@ class Handler(BaseHTTPRequestHandler):
                 c.commit()
             return self.ok(product_with_images(c, self.get_product(c, img["product_id"])))
 
-        # ----- orders -----
-        if seg == ["orders"] and method == "GET":
-            sql, args = "SELECT * FROM orders WHERE 1=1", []
+        # ----- conversations -----
+        if seg == ["conversations"] and method == "GET":
+            attention = ("(SELECT COUNT(*) FROM messages m WHERE m.conversation_id=cv.id "
+                         "AND m.status IN ('hold','manual','pending'))")
+            sql = (f"SELECT cv.*, p.name AS product_name, p.sku AS product_sku, "
+                   f"{attention} AS attention, "
+                   f"(SELECT COUNT(*) FROM messages m WHERE m.conversation_id=cv.id) AS message_count "
+                   f"FROM conversations cv LEFT JOIN products p ON p.id=cv.product_id WHERE 1=1")
+            args = []
             if qs.get("q"):
-                sql += " AND (xianyu_order_no LIKE ? OR product_name_snapshot LIKE ? OR product_sku_snapshot LIKE ?)"
+                sql += " AND (cv.buyer_nick LIKE ? OR cv.last_message LIKE ? OR p.name LIKE ?)"
                 args += [f"%{qs['q']}%"] * 3
-            if qs.get("status"): sql += " AND status=?"; args.append(qs["status"])
-            rows = c.execute(sql + " ORDER BY created_at DESC", args).fetchall()
-            return self.ok([row_dict(r) for r in rows])
+            if qs.get("attention") in ("1", "true"):
+                sql += f" AND {attention} > 0"
+            sql += " ORDER BY cv.last_message_at DESC LIMIT 300"
+            return self.ok([row_dict(r) for r in c.execute(sql, args).fetchall()])
 
-        if seg == ["orders"] and method == "POST":
-            b = self.read_json()
-            order_no = str(b.get("xianyu_order_no", "")).strip()
-            if not order_no: raise ApiError(400, "请填写闲鱼订单号")
-            exist = c.execute("SELECT * FROM orders WHERE xianyu_order_no=?", (order_no,)).fetchone()
-            if exist:
-                raise ApiError(409, "该订单已经存在，不能重复登记", "ORDER_DUPLICATE",
-                               {"existing_order_id": exist["id"]})
-            product = None
-            if b.get("product_id"):
-                product = c.execute("SELECT * FROM products WHERE id=?", (b["product_id"],)).fetchone()
-            elif b.get("sku"):
-                product = c.execute("SELECT * FROM products WHERE sku=?", (str(b["sku"]).strip(),)).fetchone()
-            if not product:
-                raise ApiError(404, "商品不存在，请先录入商品或检查 SKU", "PRODUCT_NOT_FOUND")
-            oid, t = uid(), now_iso()
-            _imgs, _checks, missing = completeness(c, product["id"])
-            status = "ready" if not missing else "pending"
-            c.execute("INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (oid, order_no, product["id"], product["sku"], product["name"],
-                       b.get("buyer_note"), b.get("order_amount"),
-                       b.get("order_time") or t, status, b.get("internal_note"),
-                       None, None, t, t))
-            log(c, "order", oid, "create", {"xianyu_order_no": order_no, "sku": product["sku"]})
+        if len(seg) == 2 and seg[0] == "conversations":
+            cid = seg[1]
+            if method == "GET":
+                return self.ok(self.conversation_detail(c, cid))
+            if method == "PUT":
+                self.get_conversation(c, cid); b = self.read_json()
+                changed = False
+                if "mode" in b:
+                    if b["mode"] not in CONV_MODES:
+                        raise ApiError(400, "会话模式不正确（auto/manual）", "BAD_MODE")
+                    c.execute("UPDATE conversations SET mode=?,updated_at=? WHERE id=?",
+                              (b["mode"], now_iso(), cid))
+                    log(c, "conversation", cid, "mode_change", {"mode": b["mode"]})
+                    changed = True
+                if "product_id" in b:
+                    pid = b["product_id"] or None
+                    if pid:
+                        if not c.execute("SELECT 1 FROM products WHERE id=?", (pid,)).fetchone():
+                            raise ApiError(404, "商品不存在", "PRODUCT_NOT_FOUND")
+                    else:
+                        # 解除关联时按 item_id 重挂可能又挂回来，这里允许显式置空
+                        pass
+                    c.execute("UPDATE conversations SET product_id=?,updated_at=? WHERE id=?",
+                              (pid, now_iso(), cid))
+                    log(c, "conversation", cid, "link_product", {"product_id": pid})
+                    changed = True
+                if b.get("clear_attention"):
+                    c.execute("UPDATE messages SET status='resolved' WHERE conversation_id=? "
+                              "AND direction='in' AND status IN ('pending','hold','manual')",
+                              (cid,))
+                    log(c, "conversation", cid, "clear_attention")
+                    changed = True
+                if not changed:
+                    raise ApiError(400, "没有要修改的字段", "EMPTY_UPDATE")
+                c.commit()
+                return self.ok(self.conversation_detail(c, cid), "会话已更新")
+
+        if len(seg) == 3 and seg[0] == "conversations" and seg[2] == "messages" and method == "POST":
+            conv = self.get_conversation(c, seg[1]); b = self.read_json()
+            content = str(b.get("content", "")).strip()
+            if not content:
+                raise ApiError(400, "回复内容不能为空")
+            if not conv["buyer_id"]:
+                raise ApiError(400, "会话缺少买家 ID，无法发送", "NO_BUYER")
+            ok, err = SERVICE.send_text(conv["chat_id"], conv["buyer_id"], content) if SERVICE \
+                else (False, "无连接服务")
+            if not ok:
+                raise ApiError(503, err or "闲鱼连接未就绪", "XY_NOT_READY")
+            out_id, t = uid(), now_iso()
+            myid = (SERVICE.myid if SERVICE and SERVICE.myid else None)
+            c.execute("""INSERT INTO messages
+                (id,conversation_id,direction,source,sender_id,sender_nick,content,
+                 msg_type,dedup_key,status,created_at)
+                VALUES(?,?,'out','human',?, '卖家',?,'text',?,'sent',?)""",
+                      (out_id, conv["id"], myid, content,
+                       "out:" + out_id, t))
+            c.execute("UPDATE messages SET status='resolved' WHERE conversation_id=? "
+                      "AND direction='in' AND status IN ('pending','hold','manual')",
+                      (conv["id"],))
+            c.execute("""UPDATE conversations SET last_message=?,last_sender='卖家',
+                last_message_at=?,updated_at=? WHERE id=?""",
+                      (trunc(content, 200), t, t, conv["id"]))
+            log(c, "conversation", conv["id"], "human_reply", {"text": trunc(content, 60)})
             c.commit()
-            return self.ok(self.order_detail(c, oid), "订单已登记", 201)
-
-        if len(seg) >= 2 and seg[0] == "orders":
-            oid = seg[1]
-            if len(seg) == 2 and method == "GET":
-                return self.ok(self.order_detail(c, oid))
-            if len(seg) == 2 and method == "PUT":
-                o = self.get_order(c, oid); b = self.read_json()
-                new_status = b.get("status", o["status"])
-                if new_status not in ORDER_STATUS:
-                    raise ApiError(400, "订单状态不正确")
-                if new_status != o["status"]:
-                    if new_status in ("sent", "completed", "generated"):
-                        raise ApiError(400, "该状态只能通过交付操作变更，不能直接修改", "BAD_TRANSITION")
-                    if new_status not in TRANSITIONS.get(o["status"], set()):
-                        raise ApiError(400, f"不能从当前状态变更为该状态", "BAD_TRANSITION")
-                c.execute("""UPDATE orders SET buyer_note=?,order_amount=?,order_time=?,
-                    status=?,internal_note=?,updated_at=? WHERE id=?""",
-                    (b.get("buyer_note", o["buyer_note"]), b.get("order_amount", o["order_amount"]),
-                     b.get("order_time", o["order_time"]), new_status,
-                     b.get("internal_note", o["internal_note"]), now_iso(), oid))
-                if new_status != o["status"]:
-                    log(c, "order", oid, "status_change", {"from": o["status"], "to": new_status})
-                c.commit(); return self.ok(self.order_detail(c, oid), "订单已保存")
-            if len(seg) == 3 and seg[2] == "delivery-preview" and method == "GET":
-                return self.ok(self.order_detail(c, oid))
-            if len(seg) == 3 and seg[2] == "generate-delivery" and method == "POST":
-                return self.generate_delivery(c, oid)
-            if len(seg) == 3 and seg[2] == "download-delivery" and method == "GET":
-                o = self.get_order(c, oid)
-                d = c.execute("SELECT * FROM deliveries WHERE order_id=? AND zip_path IS NOT NULL "
-                              "ORDER BY created_at DESC LIMIT 1", (oid,)).fetchone()
-                if not d or not Path(d["zip_path"]).is_file():
-                    raise ApiError(404, "尚未生成交付包，请先生成 ZIP", "NO_DELIVERY_ZIP")
-                fname = f"{safe_name(o['xianyu_order_no'])}_{safe_name(o['product_sku_snapshot'])}_delivery.zip"
-                return self.send_file(d["zip_path"], fname, "application/zip")
-            if len(seg) == 3 and seg[2] in ("mark-sent", "mark-completed") and method == "POST":
-                o = self.get_order(c, oid); b = self.read_json()
-                if not b.get("confirm"):
-                    raise ApiError(400, "请先确认已在闲鱼实际发送后再标记", "NEED_CONFIRM")
-                if seg[2] == "mark-sent":
-                    if o["status"] in ("sent", "completed") and not b.get("reconfirm"):
-                        raise ApiError(409, "该订单已标记发送，如确需再次标记请再次确认", "ALREADY_SENT")
-                    if o["status"] in ("cancelled", "refunded"):
-                        raise ApiError(400, "已取消/已退款订单不能标记发送", "BAD_TRANSITION")
-                    t = now_iso()
-                    c.execute("UPDATE orders SET status='sent',sent_at=?,updated_at=? WHERE id=?", (t, t, oid))
-                    c.execute("UPDATE deliveries SET sent_at=?,status='sent' WHERE order_id=?", (t, oid))
-                    log(c, "order", oid, "mark_sent", {"from": o["status"]})
-                else:
-                    if o["status"] != "sent" and not (o["status"] == "completed" and b.get("reconfirm")):
-                        raise ApiError(400, "请先标记已发送，再标记已完成", "BAD_TRANSITION")
-                    t = now_iso()
-                    c.execute("UPDATE orders SET status='completed',completed_at=?,updated_at=? WHERE id=?", (t, t, oid))
-                    c.execute("UPDATE deliveries SET completed_at=?,status='completed' WHERE order_id=?", (t, oid))
-                    log(c, "order", oid, "mark_completed", {"from": o["status"]})
-                c.commit(); return self.ok(self.order_detail(c, oid), "状态已更新")
+            return self.ok(self.conversation_detail(c, conv["id"]), "回复已发送")
 
         # ----- FAQ -----
         if seg == ["faq"] and method == "GET":
@@ -514,7 +1136,8 @@ class Handler(BaseHTTPRequestHandler):
             c.execute("INSERT INTO faq VALUES(?,?,?,?,?,?,?)",
                       (fid, b["question"], b["answer"], b.get("category"),
                        1 if b.get("enabled", True) else 0, t, t)); c.commit()
-            return self.ok(row_dict(c.execute("SELECT * FROM faq WHERE id=?", (fid,)).fetchone()), "FAQ 已添加", 201)
+            return self.ok(row_dict(c.execute("SELECT * FROM faq WHERE id=?", (fid,)).fetchone()),
+                           "FAQ 已添加", 201)
         if len(seg) == 2 and seg[0] == "faq" and method in ("PUT", "DELETE"):
             row = c.execute("SELECT * FROM faq WHERE id=?", (seg[1],)).fetchone()
             if not row: raise ApiError(404, "FAQ 不存在")
@@ -525,24 +1148,67 @@ class Handler(BaseHTTPRequestHandler):
             c.execute("UPDATE faq SET question=?,answer=?,category=?,enabled=?,updated_at=? WHERE id=?",
                       (m["question"], m["answer"], m.get("category"),
                        1 if m.get("enabled", 1) else 0, now_iso(), seg[1])); c.commit()
-            return self.ok(row_dict(c.execute("SELECT * FROM faq WHERE id=?", (seg[1],)).fetchone()), "FAQ 已保存")
+            return self.ok(row_dict(c.execute("SELECT * FROM faq WHERE id=?", (seg[1],)).fetchone()),
+                           "FAQ 已保存")
 
-        # ----- AI -----
-        if seg == ["ai", "generate-reply"] and method == "POST":
-            return self.ai_reply(c, self.read_json())
-
-        # ----- settings / backup -----
+        # ----- settings -----
         if seg == ["settings"] and method == "GET":
-            s = get_settings(c); s["ai_api_key_set"] = bool(s.pop("ai_api_key", ""))
+            s = get_settings(c)
+            s["ai_api_key_set"] = bool(s.pop("ai_api_key", ""))
+            s["xy_cookie_set"] = bool((s.pop("xy_cookie", "") or "").strip())
             return self.ok(s)
         if seg == ["settings"] and method == "PUT":
             b = self.read_json()
-            for k in ("delivery_template", "ai_provider", "ai_base_url", "ai_model", "ai_tone"):
+            cookie_changed = False
+            for k in ("ai_provider", "ai_base_url", "ai_model", "ai_tone",
+                      "auto_debounce_sec"):
                 if k in b:
                     c.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, str(b[k])))
-            if b.get("ai_api_key"):  # empty = keep existing; never echoed back
+            if "auto_reply_enabled" in b:
+                v = b["auto_reply_enabled"]
+                val = "1" if (v is True or str(v).strip().lower() in ("1", "true", "on")) else "0"
+                c.execute("INSERT OR REPLACE INTO settings VALUES('auto_reply_enabled',?)", (val,))
+            if b.get("ai_api_key"):  # 空 = 保持不变；永不回显
                 c.execute("INSERT OR REPLACE INTO settings VALUES('ai_api_key',?)", (b["ai_api_key"],))
-            c.commit(); return self.ok(None, "设置已保存")
+            if (b.get("xy_cookie") or "").strip():  # 空 = 保持不变
+                c.execute("INSERT OR REPLACE INTO settings VALUES('xy_cookie',?)",
+                          (b["xy_cookie"].strip(),))
+                cookie_changed = True
+            c.commit()
+            if cookie_changed and SERVICE:
+                SERVICE.restart()  # 用新 Cookie 重连
+            return self.ok(None, "设置已保存")
+
+        # ----- xianyu -----
+        if seg == ["xianyu", "status"] and method == "GET":
+            st = SERVICE.status() if SERVICE else {"connected": False, "cookie_state": "missing"}
+            s = get_settings(c)
+            st = {**st,
+                  "cookie_set": bool((s.get("xy_cookie") or "").strip()),
+                  "auto_reply_enabled": s.get("auto_reply_enabled", "1") == "1",
+                  "auto_debounce_sec": s.get("auto_debounce_sec", "6")}
+            return self.ok(st)
+        if seg == ["xianyu", "test-cookie"] and method == "POST":
+            b = self.read_json(); s = get_settings(c)
+            cookie = str(b.get("cookie") or "").strip() or (s.get("xy_cookie") or "").strip()
+            if not cookie:
+                raise ApiError(400, "请先粘贴闲鱼 Cookie", "NO_COOKIE")
+            myid = ""
+            try:
+                myid = xy.trans_cookies(cookie).get("unb", "")
+            except Exception:
+                myid = ""
+            device_id = (s.get("xy_device_id") or "").strip() or \
+                xy.generate_device_id(myid or "0")
+            res = xy.fetch_im_token(cookie, device_id)
+            return self.ok({"ok": res["ok"], "myid": myid,
+                            "error": res["error"], "session_expired": res["session_expired"]})
+        if seg == ["xianyu", "reconnect"] and method == "POST":
+            if SERVICE:
+                SERVICE.restart()
+            return self.ok(None, "正在重连闲鱼")
+
+        # ----- backup / restore -----
         if seg == ["system", "backup"] and method in ("GET", "POST"):
             path = self.make_backup(c, BACKUPS_DIR / f"backup_{datetime.now(JST):%Y%m%d_%H%M%S}.zip")
             return self.send_file(path, path.name, "application/zip")
@@ -557,158 +1223,43 @@ class Handler(BaseHTTPRequestHandler):
         if not str(b.get("sku", "")).strip(): raise ApiError(400, "请填写商品编号/SKU")
         if b.get("category") not in CATEGORIES: raise ApiError(400, "请选择商品分类")
         if b.get("status", "available") not in PRODUCT_STATUS: raise ApiError(400, "商品状态不正确")
+        for key in ("purchase_price", "sell_price"):
+            v = b.get(key)
+            if v in (None, ""):
+                b[key] = None
+            else:
+                try: b[key] = float(v)
+                except Exception: raise ApiError(400, f"{key} 必须是数字")
 
     def get_product(self, c, pid):
         p = c.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
         if not p: raise ApiError(404, "商品不存在", "PRODUCT_NOT_FOUND")
         return p
 
-    def get_order(self, c, oid):
-        o = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
-        if not o: raise ApiError(404, "订单不存在", "ORDER_NOT_FOUND")
-        return o
+    def get_conversation(self, c, cid):
+        conv = c.execute("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone()
+        if not conv: raise ApiError(404, "会话不存在", "CONVERSATION_NOT_FOUND")
+        return conv
 
-    def order_detail(self, c, oid):
-        o = self.get_order(c, oid)
-        d = row_dict(o)
-        p = c.execute("SELECT * FROM products WHERE id=?", (o["product_id"],)).fetchone()
+    def conversation_detail(self, c, cid):
+        conv = self.get_conversation(c, cid)
+        d = row_dict(conv)
+        p = c.execute("SELECT * FROM products WHERE id=?",
+                      (conv["product_id"],)).fetchone() if conv["product_id"] else None
         d["product"] = product_with_images(c, p) if p else None
-        imgs, checks, missing = completeness(c, o["product_id"])
-        d["checks"], d["missing"] = checks, missing
-        d["can_generate"] = not missing
-        d["delivery_template"] = get_settings(c).get("delivery_template", DEFAULT_TEMPLATE)
-        d["deliveries"] = [row_dict(r) for r in c.execute(
-            "SELECT id,manifest_json,generated_at,sent_at,completed_at,status,created_at "
-            "FROM deliveries WHERE order_id=? ORDER BY created_at DESC", (oid,))]
+        d["messages"] = [row_dict(m) for m in c.execute(
+            "SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at, id", (cid,))]
+        d["attention"] = c.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=? AND status IN "
+            "('hold','manual','pending')", (cid,)).fetchone()[0]
         return d
-
-    def generate_delivery(self, c, oid):
-        o = self.get_order(c, oid)
-        if o["status"] in ("cancelled", "refunded"):
-            raise ApiError(400, "已取消/已退款订单不能生成交付包", "BAD_TRANSITION")
-        imgs, checks, missing = completeness(c, o["product_id"])
-        if missing:
-            raise ApiError(400, "缺少必需照片：" + "、".join(missing) + "，请先到商品页补充",
-                           "MISSING_PHOTOS", {"missing": missing})
-        for img in imgs:
-            if not Path(img["storage_path"]).is_file():
-                raise ApiError(400, f"图片文件丢失：{img['file_name']}，请重新上传", "FILE_MISSING")
-        folder = f"{safe_name(o['xianyu_order_no'])}_{safe_name(o['product_sku_snapshot'])}"
-        out_dir = DELIVERIES_DIR / oid; out_dir.mkdir(parents=True, exist_ok=True)
-        zip_path = out_dir / f"{folder}_delivery.zip"
-        counters, manifest = {}, []
-        type_label = {"front": "卡片正面照片", "back": "卡片背面照片", "detail": "卡片细节照片",
-                      "other": "其他照片", "receipt": "日本购买小票照片"}
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-            for img in imgs:
-                t = img["image_type"]; counters[t] = counters.get(t, 0) + 1
-                ext = Path(img["storage_path"]).suffix
-                base = t if counters[t] == 1 and t in ("front", "back", "receipt") \
-                    else f"{t}_{counters[t]:02d}"
-                sub = "02_receipt" if t == "receipt" else "01_card"
-                arc = f"{folder}/{sub}/{base}{ext}"
-                z.write(img["storage_path"], arc)  # original quality, never thumbnail
-                manifest.append({"file": arc, "type": t, "label": type_label[t],
-                                 "original_name": img["file_name"]})
-            info = (f"订单编号：{o['xianyu_order_no']}\n商品编号：{o['product_sku_snapshot']}\n"
-                    f"商品名称：{o['product_name_snapshot']}\n\n交付内容：\n" +
-                    "\n".join(f"{i+1}. {m['label']}（{m['file']}）" for i, m in enumerate(manifest)) +
-                    f"\n\n生成时间：{now_iso()}\n")
-            z.writestr(f"{folder}/delivery_info.txt", info)
-        did, t = uid(), now_iso()
-        c.execute("INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,?,?)",
-                  (did, oid, str(zip_path), json.dumps(manifest, ensure_ascii=False),
-                   t, o["sent_at"], o["completed_at"],
-                   "sent" if o["status"] in ("sent", "completed") else "generated", t))
-        # Generating a ZIP must NEVER mark the order as sent.
-        if o["status"] in ("pending", "ready", "exception"):
-            c.execute("UPDATE orders SET status='generated',updated_at=? WHERE id=?", (t, oid))
-        log(c, "order", oid, "generate_delivery", {"files": [m["file"] for m in manifest]})
-        c.commit()
-        return self.ok(self.order_detail(c, oid), "交付包已生成（尚未发送，请人工在闲鱼发送）")
-
-    def faq_match(self, c, message):
-        rows = c.execute("SELECT * FROM faq WHERE enabled=1").fetchall()
-        def score(r):
-            text = r["question"]
-            grams = {text[i:i+2] for i in range(len(text) - 1)}
-            return sum(1 for g in grams if g in message)
-        ranked = sorted(rows, key=score, reverse=True)
-        return [r for r in ranked if score(r) > 0][:3]
-
-    def ai_reply(self, c, b):
-        message = str(b.get("buyer_message", "")).strip()
-        if not message: raise ApiError(400, "请粘贴买家消息")
-        product = None
-        if b.get("product_id"):
-            product = c.execute("SELECT * FROM products WHERE id=?", (b["product_id"],)).fetchone()
-        elif b.get("sku"):
-            product = c.execute("SELECT * FROM products WHERE sku=?", (str(b["sku"]).strip(),)).fetchone()
-        matched = self.faq_match(c, message)
-        # PUBLIC context only — purchase price / location / internal notes never leave here.
-        public = "（未选择商品）"
-        if product:
-            public = (f"商品名称：{product['name']}\n分类：{product['category']}\n"
-                      f"描述：{product['description'] or '无'}\n"
-                      f"公开备注：{product['public_note'] or '无'}")
-        warning = ("该问题涉及退款/真伪/争议，请人工判断后再回复，不要直接承诺。"
-                   if any(k in message for k in SENSITIVE) else None)
-        s = get_settings(c)
-        provider = s.get("ai_provider", "faq")
-        if provider in ("openai", "ollama"):
-            prompt = (f"你是日本卡片代购业务的中文客服助手。语气：{s.get('ai_tone','')}。\n"
-                      "规则：只能使用已提供的真实商品资料；不确定的信息明确表示需要人工确认；"
-                      "不透露内部成本、利润和内部备注；不擅自承诺退款、赔偿或交付时间；"
-                      "不用夸张营销语言；回复简短，适合闲鱼聊天；只输出建议回复。\n\n"
-                      f"商品资料：\n{public}\n\nFAQ：\n" +
-                      ("\n".join(f"问：{r['question']}\n答：{r['answer']}" for r in matched) or "无") +
-                      f"\n\n买家消息：{message}")
-            try:
-                reply = self.call_ai(s, provider, prompt)
-                return self.ok({"reply": reply, "source": provider, "warning": warning,
-                                "matched_faq": [row_dict(r) for r in matched]})
-            except Exception as e:
-                print("AI provider unavailable, FAQ fallback:", repr(e), file=sys.stderr)
-        # FAQ fallback — system fully usable with no AI at all
-        if matched:
-            reply = matched[0]["answer"]
-            if len(matched) > 1 and "小票" in message and "小票" not in reply:
-                reply += " " + matched[1]["answer"].replace("您好，", "")
-        elif product:
-            reply = f"您好，关于「{product['name']}」的这个问题我先确认一下，稍后回复您。"
-        else:
-            reply = "您好，这个问题我先确认一下，稍后回复您。"
-        return self.ok({"reply": reply, "source": "faq", "warning": warning,
-                        "matched_faq": [row_dict(r) for r in matched]})
-
-    def call_ai(self, s, provider, prompt):
-        base = (s.get("ai_base_url") or "").rstrip("/")
-        model = s.get("ai_model") or ""
-        if provider == "ollama":
-            url = (base or "http://127.0.0.1:11434") + "/api/chat"
-            payload = {"model": model or "qwen2.5", "stream": False,
-                       "messages": [{"role": "user", "content": prompt}]}
-            headers = {"Content-Type": "application/json"}
-            parse = lambda d: d["message"]["content"].strip()
-        else:  # OpenAI-compatible, incl. the seller's local model endpoint
-            url = (base or "http://127.0.0.1:12345/v1") + "/chat/completions"
-            payload = {"model": model or "local-model", "temperature": 0.3,
-                       "messages": [{"role": "user", "content": prompt}]}
-            headers = {"Content-Type": "application/json"}
-            if s.get("ai_api_key"):
-                headers["Authorization"] = "Bearer " + s["ai_api_key"]
-            parse = lambda d: d["choices"][0]["message"]["content"].strip()
-        req = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                                     headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return parse(json.loads(resp.read()))
 
     def make_backup(self, c, dest):
         BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
         tmp_db = BACKUPS_DIR / f".tmp_{uid()}.db"
         dest_conn = sqlite3.connect(tmp_db)
         c.backup(dest_conn); dest_conn.close()
-        s = get_settings(c); s.pop("ai_api_key", None)  # secrets never in backups
+        s = get_settings(c); s.pop("ai_api_key", None); s.pop("xy_cookie", None)
         with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(tmp_db, "database/app.db")
             z.writestr("settings.json", json.dumps(s, ensure_ascii=False, indent=2))
@@ -740,10 +1291,9 @@ class Handler(BaseHTTPRequestHandler):
         tables = {r[0] for r in check.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         check.close()
-        if not ok or not {"products", "orders", "product_images"} <= tables:
+        if not ok or not {"products", "product_images", "conversations"} <= tables:
             tmp.unlink(missing_ok=True)
             raise ApiError(400, "备份数据库完整性校验失败，已取消恢复", "BAD_BACKUP")
-        # auto-backup current data first, then swap
         self.make_backup(c, BACKUPS_DIR / f"pre_restore_{datetime.now(JST):%Y%m%d_%H%M%S}.zip")
         c.close()
         import shutil
@@ -755,7 +1305,6 @@ class Handler(BaseHTTPRequestHandler):
                 target = PRODUCTS_DIR / n[len("products/"):]
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(z.read(n))
-        # fix stored absolute paths to this machine's data dir
         c2 = db()
         for r in c2.execute("SELECT id,product_id,storage_path FROM product_images").fetchall():
             c2.execute("UPDATE product_images SET storage_path=? WHERE id=?",
@@ -767,13 +1316,15 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     init_db()
     port = int(os.environ.get("JCD_PORT", "8765"))
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)  # localhost only by default
-    print(f"Japan Card Delivery 已启动：http://127.0.0.1:{port}  （Ctrl+C 停止）")
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)  # 默认只监听本机
+    print(f"Japan Card · 闲鱼 AI 客服 已启动：http://127.0.0.1:{port}  （Ctrl+C 停止）")
     print(f"数据目录：{DATA}")
+    SERVICE.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n已停止。")
+        SERVICE.stop()
 
 
 if __name__ == "__main__":
