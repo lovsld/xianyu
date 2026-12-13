@@ -94,9 +94,11 @@ data/
   卖家后台 `mtop.idle.pc.backend.idleitem.editdetail`（描述/主图/类目，7 天缓存增量拉取）；
   列表不可用时退回个人版 `mtop.idle.web.xyh.item.list`（仅在售）。
   参照 `zhinianboke/xianyu-auto-reply` 的实现结论，抽取单账号最小子集。
-- **AI**：默认 OpenAI 兼容接口 `http://127.0.0.1:12345/v1`（你的本地模型），
-  模型名在设置里填；也支持 Ollama 或「仅 FAQ 模板」。AI 要求输出
-  `{"action":"reply"|"hold","reply":…,"reason":…}`，解析做了宽容兜底（代码块/纯文本）。
+- **AI**：默认 OpenAI 兼容接口 `http://127.0.0.1:8001/v1`（你的本地模型），
+  默认模型名已预填 `corysus/Qwen4-35B-A3B-Uncensored-Sushi-STQ-6bpw`——服务端要求
+  精确 model id，留空即用默认，设置页可改；也支持 Ollama 或「仅 FAQ 模板」。
+  AI 要求输出 `{"reply":…,"needs_human":…,"reason":…}`，解析做了宽容兜底
+  （代码块/散文内嵌 JSON/纯文本/旧 action 格式），思考链（reasoning_content）不会混进回复。
 - 图片校验用文件头魔数（JPG/PNG/WEBP）；缩略图为浏览器缩放显示原图。
 
 ## 试运行模拟数据（一键）

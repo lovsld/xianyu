@@ -95,6 +95,11 @@ BARGAIN = ["刀", "便宜", "优惠", "最低", "包邮", "少点", "降价", "�
 # AI 不可用且无 FAQ 可答时的过渡话术（保住「句句有回应」）
 DEFAULT_ACK = "您好，收到～这个我先确认一下，稍后回复您哈。"
 HISTORY_LIMIT = 10          # 进 AI 上下文的历史条数
+# 本地模型默认端点（OpenAI 兼容）与默认模型名：服务端要求精确 model id，
+# 设置里模型名留空时用这个
+DEFAULT_AI_BASE = "http://127.0.0.1:8001/v1"
+DEFAULT_AI_MODEL = "corysus/Qwen4-35B-A3B-Uncensored-Sushi-STQ-6bpw"
+OLD_AI_BASE = "http://127.0.0.1:12345/v1"   # 旧默认，init_db 里迁移
 DEFAULT_FAQ = [
     ("这是日本购买的吗？", "您好，是的，这张卡是在日本购买的。", "购买"),
     ("有购买小票吗？", "您好，可以提供对应的日本购买小票照片，下单后会和卡片照片一起发给您。", "小票"),
@@ -200,13 +205,20 @@ def init_db():
                       " VALUES(?,?,?,?,1,?,?)", (uid(), q, a, cat, now_iso(), now_iso()))
     defaults = {
         "ai_provider": "openai",  # openai 兼容(含本地模型) | ollama | faq
-        "ai_base_url": "http://127.0.0.1:12345/v1",
-        "ai_model": "", "ai_api_key": "", "ai_tone": "自然、礼貌、简短",
+        "ai_base_url": DEFAULT_AI_BASE,
+        "ai_model": DEFAULT_AI_MODEL, "ai_api_key": "",
+        "ai_tone": "自然、礼貌、简短",
         "xy_cookie": "", "xy_device_id": "",
         "auto_reply_enabled": "1", "auto_debounce_sec": "6",
     }
     for k, v in defaults.items():
         c.execute("INSERT OR IGNORE INTO settings VALUES(?,?)", (k, v))
+    # 迁移：旧默认端点 12345 → 8001；模型名为空的补默认（服务端要精确 id）
+    s = get_settings(c)
+    if s.get("ai_base_url") == OLD_AI_BASE:
+        c.execute("INSERT OR REPLACE INTO settings VALUES('ai_base_url',?)", (DEFAULT_AI_BASE,))
+    if not (s.get("ai_model") or "").strip():
+        c.execute("INSERT OR REPLACE INTO settings VALUES('ai_model',?)", (DEFAULT_AI_MODEL,))
     c.commit(); c.close()
 
 
@@ -276,16 +288,17 @@ def call_ai(s, provider, prompt):
         headers = {"Content-Type": "application/json"}
         parse = lambda d: d["message"]["content"].strip()
     else:  # OpenAI 兼容接口（含卖家本地模型）
-        url = (base or "http://127.0.0.1:12345/v1") + "/chat/completions"
-        payload = {"model": model or "local-model", "temperature": 0.3,
+        url = (base or DEFAULT_AI_BASE) + "/chat/completions"
+        payload = {"model": model or DEFAULT_AI_MODEL, "temperature": 0.3,
                    "messages": [{"role": "user", "content": prompt}]}
         headers = {"Content-Type": "application/json"}
         if s.get("ai_api_key"):
             headers["Authorization"] = "Bearer " + s["ai_api_key"]
-        parse = lambda d: d["choices"][0]["message"]["content"].strip()
+        # content 为最终回复；reasoning_content（思考链）单独存放，不取
+        parse = lambda d: (d["choices"][0]["message"].get("content") or "").strip()
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                  headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=60) as resp:  # 推理模型可能想很久
         return parse(json.loads(resp.read()))
 
 
@@ -689,7 +702,9 @@ class ReplyEngine:
             "4. 退款/真伪/争议：保守自然地接（如「正品，有小票的」「没拆封都能退哈」），别把话说死 → needs_human。\n"
             "5. 买家发图片/语音你看不到内容 → 自然接一句（如「看到图啦」）→ needs_human。\n"
             "6. 打招呼/寒暄/简单确认 → 简短自然回应，needs_human=false。\n"
-            "7. 不透露购买成本、利润与内部备注。\n\n"
+            "7. 不透露购买成本、利润与内部备注。\n"
+            "8. 直接回应买家当前这句话：别总以「在的哈～」这类寒暄开头"
+            "（除非买家就在问在不在），也别重复上一轮已经说过的内容。\n\n"
             f"关联商品资料：\n{public}\n\n"
             f"会话历史（旧→新，[买家]/[卖家]）：\n{history or '无'}\n\n"
             f"FAQ 参考：\n{faq_txt}\n\n"
