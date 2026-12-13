@@ -55,6 +55,36 @@ def map_category(cat_name):
     if "代下单" in cat or "商超" in cat:
         return "代下单"
     return "其他"
+
+
+def map_item_status(status_desc, item_status=""):
+    """平台商品状态 → 本系统商品状态。"""
+    d = str(status_desc or "").strip()
+    if "在卖" in d or "在售" in d:
+        return "available"
+    if "售出" in d or "已售" in d:
+        return "sold"
+    if d:
+        return "paused"          # 审核中/下架等
+    return {"0": "available", "1": "sold"}.get(str(item_status), "paused")
+
+
+def sku_summary_text(skus, limit=12):
+    """多规格明细 → 描述里可用的文本行（让 AI 能答「某面额多少钱/有货吗」）。"""
+    lines = []
+    for s in (skus or [])[:limit]:
+        if not isinstance(s, dict):
+            continue
+        specs, price, qty = s.get("specs") or "", s.get("price") or "", s.get("quantity")
+        if not specs and price in ("", None):
+            continue
+        line = f"- {specs}" if specs else "-"
+        if price not in ("", None):
+            line += f" ¥{price}"
+        if qty not in ("", None):
+            line += f"（库存 {qty}）"
+        lines.append(line)
+    return "\n".join(lines)
 PRODUCT_STATUS = {"available", "sold", "paused", "archived"}
 CONV_MODES = {"auto", "manual"}
 # 需要人工关注的消息状态（会话红/蓝点计数用）
@@ -114,6 +144,7 @@ def init_db():
       purchase_date TEXT, purchase_location TEXT,
       status TEXT NOT NULL DEFAULT 'available', internal_note TEXT,
       public_note TEXT, xianyu_item_id TEXT, sell_price REAL,
+      detail_synced_at TEXT,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS product_images(
       id TEXT PRIMARY KEY, product_id TEXT NOT NULL REFERENCES products(id),
@@ -156,6 +187,8 @@ def init_db():
         c.execute("ALTER TABLE products ADD COLUMN xianyu_item_id TEXT")
     if cols and "sell_price" not in cols:
         c.execute("ALTER TABLE products ADD COLUMN sell_price REAL")
+    if cols and "detail_synced_at" not in cols:
+        c.execute("ALTER TABLE products ADD COLUMN detail_synced_at TEXT")
     ccols = {r["name"] for r in c.execute("PRAGMA table_info(conversations)")}
     if ccols and "item_title" not in ccols:
         c.execute("ALTER TABLE conversations ADD COLUMN item_title TEXT")
@@ -815,12 +848,9 @@ class XianyuService:
 
     def _auto_sync(self):
         try:
-            summ = sync_products()
-            if summ.get("created") or summ.get("updated"):
-                print(f"[商品] 自动同步：新增 {summ['created']}、更新 {summ['updated']}",
-                      file=sys.stderr)
+            start_sync("auto")
         except Exception as e:
-            print(f"[商品] 自动同步失败: {e!r}", file=sys.stderr)
+            print(f"[商品] 自动同步启动失败: {e!r}", file=sys.stderr)
 
     def _recv_loop(self, stop_ev, ws):
         while not stop_ev.is_set():
@@ -897,18 +927,25 @@ def _download_image(url, timeout=20):
         return None
 
 
-def sync_products(fetch_detail=None, download_image=None):
-    """从闲鱼卖家后台拉取商品详情，幂等 upsert 进商品库。
+DETAIL_REFRESH_DAYS = 7  # 富详情（描述/多图/类目）的最长缓存天数
 
-    商品 ID 来源：已有会话（含首连回填）+ 已登记商品的闲鱼商品 ID——
-    闲鱼没有「我的商品列表」接口，有会话的商品必然覆盖（新品上架后几天内也会有会话）。
 
-    - 新建：sku=商品ID、名称/描述/售价/图片来自详情、分类按平台类目映射；
-    - 更新：只刷 名称/描述/售价 与缺失图片，不动用户手改的分类、状态、
-      内部备注、公开备注、购买信息和小票照片；
-    - 关联：同步后把 item_id 相同的会话挂到该商品（原本未关联的）。
+def sync_products(fetch_detail=None, download_image=None, fetch_list=None):
+    """两阶段商品同步，幂等 upsert 进商品库。
+
+    阶段一 fetch_item_list 翻页拉全店列表（鱼小铺主路径，个人版兜底）：
+      itemId/标题/价格(区间取最低)/状态/封面图/SKU——轻量，每次同步都刷新。
+    阶段二 editdetail 只给「新商品、从未富化、或富化超过 7 天」的商品：
+      富文本描述（并附 SKU 库存行）/ 多图 / 平台类目。
+    商品 ID 另含会话 item_id 与已登记商品 ID（覆盖买家侧商品与列表外商品）。
+
+    upsert 规则：新建全取闲鱼数据；更新刷 名称/价格/状态（状态只在当前为
+    available/sold 时跟随平台，不覆盖手动 paused/archived）；描述/图片/类目
+    只在详情路径写入；用户手改的分类、内部备注、公开备注、购买信息、
+    小票照片一律不动。会话按 item_id 反向关联。
     """
     fetch = fetch_detail or xy.fetch_item_detail
+    flist = fetch_list or xy.fetch_item_list
     downloader = download_image or _download_image
     c = db()
     try:
@@ -916,61 +953,140 @@ def sync_products(fetch_detail=None, download_image=None):
         cookie = xy.normalize_cookie(s.get("xy_cookie") or "")
         if not cookie:
             return {"ok": False, "total": 0, "created": 0, "updated": 0,
-                    "errors": [], "message": "未配置闲鱼 Cookie"}
-        item_ids = []
-        for r in c.execute("SELECT DISTINCT item_id FROM conversations "
-                           "WHERE item_id IS NOT NULL AND item_id != ''"):
-            item_ids.append(str(r["item_id"]))
-        for r in c.execute("SELECT xianyu_item_id FROM products "
-                           "WHERE xianyu_item_id IS NOT NULL AND xianyu_item_id != ''"):
-            v = str(r["xianyu_item_id"])
-            if v not in item_ids:
-                item_ids.append(v)
-        summ = {"ok": True, "total": len(item_ids), "created": 0, "updated": 0,
-                "errors": [], "message": ""}
-        for item_id in item_ids:
-            res = fetch(cookie, item_id)
-            if res.get("cookies") and res["cookies"] != cookie:
-                cookie = res["cookies"]
+                    "errors": [], "message": "未配置闲鱼 Cookie", "list_error": ""}
+
+        def persist_cookie(new_cookie):
+            nonlocal cookie
+            if new_cookie and new_cookie != cookie:
+                cookie = new_cookie
                 c.execute("INSERT OR REPLACE INTO settings VALUES('xy_cookie',?)",
                           (cookie,))
                 c.commit()
+
+        # ---- 阶段一：全店列表（翻页，最多 20 页；单页失败重试一次）----
+        list_items = {}
+        list_err = ""
+        page = 1
+        while page <= 20:
+            res = flist(cookie, page_no=page, page_size=50)
             if not res.get("ok"):
-                summ["errors"].append({"item_id": item_id,
-                                       "error": str(res.get("error", ""))[:60]})
-                time.sleep(0.3)
-                continue
-            title = (res.get("title") or "").strip() or f"闲鱼商品 {item_id}"
-            desc = (res.get("description") or "").strip() or None
-            price = res.get("price")
-            row = c.execute("SELECT * FROM products WHERE xianyu_item_id=?",
-                            (item_id,)).fetchone()
+                time.sleep(1.5)
+                res = flist(cookie, page_no=page, page_size=50)
+            persist_cookie(res.get("cookies"))
+            if not res.get("ok"):
+                list_err = res.get("error", "")
+                break
+            for it in res.get("items") or []:
+                if it.get("item_id"):
+                    list_items[it["item_id"]] = it
+            if not res.get("has_more") or not res.get("items"):
+                break
+            page += 1
+
+        # ---- 商品 ID 全集：列表 + 会话 + 已登记 ----
+        item_ids = list(list_items)
+        for r in c.execute("SELECT DISTINCT item_id FROM conversations "
+                           "WHERE item_id IS NOT NULL AND item_id != ''"):
+            if str(r["item_id"]) not in list_items:
+                item_ids.append(str(r["item_id"]))
+        for r in c.execute("SELECT xianyu_item_id FROM products "
+                           "WHERE xianyu_item_id IS NOT NULL AND xianyu_item_id != ''"):
+            v = str(r["xianyu_item_id"])
+            if v not in list_items and v not in item_ids:
+                item_ids.append(v)
+
+        summ = {"ok": True, "total": len(item_ids), "created": 0, "updated": 0,
+                "errors": [], "message": "", "list_error": list_err}
+        now = datetime.now(JST)
+        for item_id in item_ids:
+            base = list_items.get(item_id)
+            prod = c.execute("SELECT * FROM products WHERE xianyu_item_id=?",
+                             (item_id,)).fetchone()
+            if not prod:
+                prod = c.execute("SELECT * FROM products WHERE sku=?",
+                                 (item_id,)).fetchone()
+            # ---- 阶段二：详情（增量富化）----
+            det, det_ok = None, False
+            # 新建、从未富化（含旧库迁移后 detail_synced_at 为空）、富化过期 → 拉详情
+            need_detail = prod is None or not prod["detail_synced_at"]
+            if prod is not None and prod["detail_synced_at"]:
+                try:
+                    age = (now - datetime.fromisoformat(prod["detail_synced_at"])).total_seconds()
+                    need_detail = age > DETAIL_REFRESH_DAYS * 86400
+                except Exception:
+                    need_detail = True
+            if need_detail:
+                det = fetch(cookie, item_id)
+                persist_cookie(det.get("cookies"))
+                det_ok = det.get("ok")
+                if not det_ok and not base:
+                    summ["errors"].append({"item_id": item_id,
+                                           "error": str(det.get("error", ""))[:60]})
+                    time.sleep(0.3)
+                    continue
+            title = ((det_ok and det.get("title")) or (base and base.get("title")) or "").strip()
+            if not title:
+                title = prod["name"] if prod else f"闲鱼商品 {item_id}"
+            price = (det_ok and det.get("price")) or (base and base.get("price_min"))
+            desc, set_desc = None, False
+            sku_txt = sku_summary_text((base or {}).get("skus"))
+            if det_ok:
+                desc = (det.get("description") or "").strip()
+                if sku_txt:
+                    desc = (desc + "\n\n" if desc else "") + "规格与库存：\n" + sku_txt
+                desc = desc or None
+                set_desc = True
+            elif sku_txt and (prod is None or not prod["description"]):
+                desc = "规格与库存：\n" + sku_txt   # 详情失败也不丢规格信息
+                set_desc = True
+            images = (det_ok and det.get("images")) or []
+            if not images and base and base.get("image_url"):
+                images = [base["image_url"]]
+            new_status = ("available" if not base else
+                          map_item_status(base.get("status_desc"), base.get("item_status")))
+
             pid = None
-            if row:
-                pid = row["id"]
-                c.execute("UPDATE products SET name=?,description=?,sell_price=?,"
-                          "updated_at=? WHERE id=?", (title, desc, price, now_iso(), pid))
+            if prod:
+                pid = prod["id"]
+                sets, args = ["name=?"], [title]
+                if price is not None:
+                    sets.append("sell_price=?"); args.append(price)
+                if not prod["xianyu_item_id"]:
+                    sets.append("xianyu_item_id=?"); args.append(item_id)
+                if set_desc:
+                    sets.append("description=?"); args.append(desc)
+                if det_ok:
+                    sets.append("detail_synced_at=?"); args.append(now_iso())
+                    if base and prod["status"] in ("available", "sold"):
+                        st = map_item_status(base.get("status_desc"),
+                                             base.get("item_status"))
+                        if st != prod["status"]:
+                            sets.append("status=?"); args.append(st)
+                sets.append("updated_at=?"); args.append(now_iso())
+                args.append(pid)
+                c.execute("UPDATE products SET " + ",".join(sets) + " WHERE id=?", args)
                 summ["updated"] += 1
             else:
                 sku_taken = c.execute("SELECT 1 FROM products WHERE sku=?",
                                       (item_id,)).fetchone()
                 sku = f"XY-{item_id}" if sku_taken else item_id
-                pid = uid()
-                t = now_iso()
+                pid, t = uid(), now_iso()
                 c.execute("""INSERT INTO products
                     (id,sku,name,category,description,purchase_price,purchase_date,
                      purchase_location,status,internal_note,public_note,
-                     xianyu_item_id,sell_price,created_at,updated_at)
-                    VALUES(?,?,?,?,?,NULL,NULL,NULL,'available',NULL,NULL,?,?,?,?)""",
-                          (pid, sku, title, map_category(res.get("cat_name")), desc,
-                           item_id, price, t, t))
+                     xianyu_item_id,sell_price,detail_synced_at,created_at,updated_at)
+                    VALUES(?,?,?,?,?,NULL,NULL,NULL,?,?,?,?,?,?,?,?)""",
+                          (pid, sku, title,
+                           map_category(det.get("cat_name") if det_ok else ""),
+                           desc, new_status, None, None, item_id, price,
+                           now_iso() if det_ok else None, t, t))
                 summ["created"] += 1
                 log(c, "product", pid, "sync_create",
                     {"item_id": item_id, "title": trunc(title, 40)})
             # 商品图：仅在还没有任何图片时补拉（最多 4 张，JPG/PNG/WEBP；HEIC 跳过）
             if not c.execute("SELECT 1 FROM product_images WHERE product_id=? LIMIT 1",
                              (pid,)).fetchone():
-                for url in (res.get("images") or [])[:4]:
+                for url in (images or [])[:4]:
                     data = downloader(url)
                     if not data or len(data) > MAX_IMAGE:
                         continue
@@ -992,7 +1108,8 @@ def sync_products(fetch_detail=None, download_image=None):
             c.execute("UPDATE conversations SET product_id=?,updated_at=? "
                       "WHERE item_id=? AND product_id IS NULL", (pid, now_iso(), item_id))
             c.commit()
-            time.sleep(0.3)
+            if need_detail:   # 纯列表刷新不用歇，拉了详情才防风控限速
+                time.sleep(0.3)
         log(c, "system", "products", "sync",
             {"total": summ["total"], "created": summ["created"],
              "updated": summ["updated"], "errors": len(summ["errors"])})
@@ -1001,9 +1118,42 @@ def sync_products(fetch_detail=None, download_image=None):
                            f"更新 {summ['updated']}")
         if summ["errors"]:
             summ["message"] += f"、跳过 {len(summ['errors'])}（详见日志）"
+        if list_err:
+            if not list_items:
+                summ["message"] += f"；商品列表接口失败（{list_err[:40]}），仅用会话/已登记商品 ID"
+            else:
+                summ["message"] += f"；列表第 {page} 页异常（{list_err[:40]}），本次可能不全，可再同步一次"
         return summ
     finally:
         c.close()
+
+
+SYNC = {"running": False, "started_at": None, "summary": None}
+_SYNC_LOCK = threading.Lock()
+
+
+def start_sync(reason="manual"):
+    """后台线程跑一次同步；已在跑时直接返回 False（防重入）。"""
+    with _SYNC_LOCK:
+        if SYNC["running"]:
+            return False
+        SYNC["running"] = True
+        SYNC["started_at"] = now_iso()
+        SYNC["summary"] = None
+
+    def run():
+        try:
+            summ = sync_products()
+        except Exception as e:
+            summ = {"ok": False, "total": 0, "created": 0, "updated": 0,
+                    "errors": [], "message": f"同步异常：{e!r}"}
+        with _SYNC_LOCK:
+            SYNC["running"] = False
+            SYNC["summary"] = summ
+        print(f"[商品] 同步完成（{reason}）：{summ.get('message', '')}", file=sys.stderr)
+
+    threading.Thread(target=run, daemon=True, name="product-sync").start()
+    return True
 
 
 ENGINE = ReplyEngine()
@@ -1152,8 +1302,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.ok(product_with_images(c, self.get_product(c, pid)), "商品已创建", 201)
 
         if seg == ["products", "sync"] and method == "POST":
-            summ = sync_products()
-            return self.ok(summ, summ.get("message") or "同步完成")
+            started = start_sync("manual")
+            return self.ok({"started": started},
+                           "同步已开始（后台运行）" if started else "同步已在进行中，请稍候")
+        if seg == ["products", "sync", "status"] and method == "GET":
+            with _SYNC_LOCK:
+                snap = dict(SYNC)
+                if isinstance(snap.get("summary"), dict):
+                    snap["summary"] = dict(snap["summary"])
+            return self.ok(snap)
 
         if len(seg) >= 2 and seg[0] == "products":
             pid = seg[1]

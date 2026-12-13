@@ -6,7 +6,8 @@
 |---|---|---|
 | GET | /api/dashboard | 闲鱼连接状态 + 今日买家消息/自动回复/待人工/会话数/商品数 + 最近会话 |
 | GET/POST | /api/products?q=&category=&status= | 商品列表（搜索/筛选）/ 新增（SKU 唯一，闲鱼商品 ID 唯一） |
-| POST | /api/products/sync | 从闲鱼卖家后台同步商品（editdetail 接口，按会话+已登记商品的闲鱼商品 ID 拉取；幂等 upsert，连接建立后也会自动跑一次） |
+| POST | /api/products/sync | 同步商品（**异步**：后台线程跑，立即返回；防重入。阶段一列表接口翻页拉全店，阶段二按 7 天缓存增量富化详情） |
+| GET | /api/products/sync/status | 同步状态与结果 `{running, started_at, summary}` |
 | GET/PUT/DELETE | /api/products/{id} | 详情 / 修改 / 删除（有会话只能归档） |
 | GET/POST | /api/products/{id}/images | 图片列表 / 上传（multipart，image_type + files 多选） |
 | GET | /api/images/{id}/file | 受控读取图片原图 |

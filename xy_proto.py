@@ -549,6 +549,123 @@ def rich_text_texts(raw):
     return out
 
 
+def parse_price_text(pt):
+    """"55.00~465.00" / "¥85.00" → 最低价 float；解析不出 → None。"""
+    s = str(pt or "").replace("¥", "").replace("￥", "").strip()
+    first = s.split("~")[0].strip()
+    try:
+        return float(first)
+    except Exception:
+        return None
+
+
+def map_skus(raw_list):
+    """卖家平台多规格明细（idleItemSkuList）→ [{price, quantity, specs}]。
+
+    specs 形如 "面额:1000日元"，多个规格用空格连接；单规格商品为空列表。
+    """
+    out = []
+    for sku in raw_list or []:
+        if not isinstance(sku, dict):
+            continue
+        feats = sku.get("features") if isinstance(sku.get("features"), dict) else {}
+        price = feats.get("priceYuan")
+        if price in (None, ""):
+            cent = sku.get("priceInCent")
+            if cent in (None, ""):
+                cent = sku.get("price")
+            try:
+                price = f"{int(cent) / 100:.2f}" if cent not in (None, "") else ""
+            except Exception:
+                price = ""
+        specs = " ".join(
+            f"{pp.get('propertyText', '')}:{pp.get('valueText', '')}"
+            for pp in (sku.get("propertyList") or []) if isinstance(pp, dict))
+        out.append({"price": str(price or ""), "quantity": sku.get("quantity"),
+                    "specs": specs})
+    return out
+
+
+SELLER_ITEM_LIST_API = "mtop.alibaba.idle.seller.pc.common.item.search"
+PERSONAL_ITEM_LIST_API = "mtop.idle.web.xyh.item.list"
+
+
+def fetch_item_list(cookie_str, page_no=1, page_size=50, timeout=20):
+    """卖家平台商品列表（鱼小铺，翻页）。失败时退回个人版「在售」列表。
+
+    返回 {ok, items, has_more, error, cookies}；items 元素：
+    {item_id, title, price_text, price_min, image_url, item_status,
+     status_desc, quantity, skus}
+    """
+    out = {"ok": False, "items": [], "has_more": False, "error": "",
+           "cookies": cookie_str}
+    # —— 鱼小铺/卖家平台（主路径）——
+    data = {"pageNo": page_no, "pageSize": page_size, "bizType": "commonPro",
+            "searchRequest": "{}"}
+    res, cookies, ret = mtop_request(
+        cookie_str, SELLER_ITEM_LIST_API, data,
+        extra_params={"spm_cnt": "a21107h.42826273.0.0", "needLoginPC": "true"},
+        extra_headers=SELLER_EXTRA_HEADERS,
+        origin=SELLER_ORIGIN, referer=SELLER_REFERER, timeout=timeout)
+    out["cookies"] = cookies
+    if res is not None and ret.startswith("SUCCESS::"):
+        biz = ((res.get("data") or {}).get("data") or {})
+        out["has_more"] = bool(biz.get("hasNextPage"))
+        for raw in biz.get("itemSearchResponseList") or []:
+            if not isinstance(raw, dict):
+                continue
+            pt = str(raw.get("reservePrice") or "")
+            out["items"].append({
+                "item_id": str(raw.get("itemId") or ""),
+                "title": str(raw.get("title") or ""),
+                "price_text": pt, "price_min": parse_price_text(pt),
+                "image_url": str(raw.get("itemImageUrl") or ""),
+                "item_status": str(raw.get("itemStatus") or ""),
+                "status_desc": str(raw.get("itemStatusDesc") or ""),
+                "quantity": raw.get("quantity"),
+                "skus": map_skus(raw.get("idleItemSkuList")),
+            })
+        out["ok"] = True
+        return out
+    seller_err = ret or ("请求失败" if res is None else "调用失败")
+    # —— 个人版兜底（仅在售；pageSize 上限 20，超限平台会报 FORBIDDEN）——
+    myid = ""
+    try:
+        myid = trans_cookies(cookie_str).get("unb", "")
+    except Exception:
+        myid = ""
+    pdata = {"needGroupInfo": False, "pageNumber": page_no, "pageSize": 20,
+             "groupName": "在售", "groupId": "", "defaultGroup": True,
+             "userId": myid}
+    res2, cookies2, ret2 = mtop_request(
+        cookie_str, PERSONAL_ITEM_LIST_API, pdata,
+        extra_params={"spm_cnt": "a21ybx.im.0.0"}, timeout=timeout)
+    out["cookies"] = cookies2 or cookies
+    if res2 is not None and ret2.startswith("SUCCESS::"):
+        d = res2.get("data") or {}
+        out["has_more"] = bool(d.get("hasMore"))
+        for card in d.get("cardList") or []:
+            cd = (card or {}).get("cardData") or {}
+            if not cd:
+                continue
+            pi = cd.get("priceInfo") or {}
+            pt = f"{pi.get('preText', '') or ''}{pi.get('price', '') or ''}"
+            st = str(cd.get("itemStatus") or "")
+            out["items"].append({
+                "item_id": str(cd.get("id") or ""),
+                "title": str(cd.get("title") or ""),
+                "price_text": pt, "price_min": parse_price_text(pt),
+                "image_url": str((cd.get("picInfo") or {}).get("url") or ""),
+                "item_status": st,
+                "status_desc": "在卖" if st in ("0", "") else "售出",
+                "quantity": None, "skus": [],
+            })
+        out["ok"] = True
+        return out
+    out["error"] = f"{seller_err}；个人版兜底: {ret2 or '失败'}"
+    return out
+
+
 def fetch_item_detail(cookie_str, item_id, timeout=20):
     """卖家后台商品编辑详情 → 商品摘要（标题/描述/价格/图片/类目）。
 

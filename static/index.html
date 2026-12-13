@@ -179,8 +179,13 @@ const imgGrid=(imgs,editable)=>`<div class="imgs">${imgs.map(i=>`<figure><img sr
 async function saveProduct(){const b={name:p_name.value,sku:p_sku.value,category:p_cat.value,status:p_status.value,description:p_desc.value,purchase_price:p_price.value?+p_price.value:null,purchase_date:p_date.value||null,purchase_location:p_loc.value,sell_price:p_sell.value?+p_sell.value:null,xianyu_item_id:p_item.value,public_note:p_pub.value,internal_note:p_note.value};
  try{const r=curProduct?await put('/api/products/'+curProduct.id,b):await post('/api/products',b);curProduct=r.data;toast(r.message+'，现在可以上传照片');vProducts()}catch(e){toast(e.message)}}
 async function editProduct(id){curProduct=(await api('/api/products/'+id)).data;view='products';renderNav();vProducts();window.scrollTo(0,0)}
-async function syncProducts(){toast('正在从闲鱼同步商品…（每个商品要拉一次详情，稍等）');
- try{const r=await post('/api/products/sync');toast(r.message);vProducts()}catch(e){toast(e.message)}}
+async function syncProducts(){
+ try{const r=await post('/api/products/sync');toast(r.message||'同步已开始');
+  for(let i=0;i<80;i++){await new Promise(x=>setTimeout(x,2500));
+   const st=(await api('/api/products/sync/status')).data;
+   if(!st.running){toast((st.summary&&st.summary.message)||'同步完成');break}}}
+ catch(e){toast(e.message)}
+ vProducts()}
 async function delProduct(){if(!confirm('确定删除该商品？已关联会话的商品只能归档。'))return;
  try{await api('/api/products/'+curProduct.id,{method:'DELETE'});curProduct=null;toast('已删除');vProducts()}catch(e){toast(e.message)}}
 async function uploadImgs(){const f=img_files.files;if(!f.length)return toast('请先选择图片');

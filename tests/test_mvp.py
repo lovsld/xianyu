@@ -427,8 +427,20 @@ def fake_fetch(cookie, item_id):
             "images": [], "cat_name": "", "item_status": "", "quantity": None,
             "error": "FAIL_BIZ_USER_NOT_AUTH", "cookies": cookie}
 fake_dl = lambda url: png((10, 20, 30)) if url.endswith(".jpg") else None
+list_empty = lambda cookie, **kw: {"ok": True, "items": [], "has_more": False,
+                                   "error": "", "cookies": cookie}
 
-s1 = app.sync_products(fetch_detail=fake_fetch, download_image=fake_dl)
+check("价格区间解析（取最低价）",
+      p.parse_price_text("55.00~465.00") == 55.0 and p.parse_price_text("¥85.00") == 85.0
+      and p.parse_price_text("") is None)
+check("商品状态映射",
+      app.map_item_status("在卖", "0") == "available" and app.map_item_status("售出", "1") == "sold"
+      and app.map_item_status("审核中", "2") == "paused" and app.map_item_status("", "0") == "available")
+check("SKU 库存文本",
+      "面额:1000日元 ¥55.00（库存 183）" in app.sku_summary_text(
+          [{"price": "55.00", "quantity": 183, "specs": "面额:1000日元"}]))
+
+s1 = app.sync_products(fetch_detail=fake_fetch, download_image=fake_dl, fetch_list=list_empty)
 cc = app.db()
 prod = cc.execute("SELECT * FROM products WHERE xianyu_item_id='9001'").fetchone()
 check("同步：新建商品（标题/售价/分类映射）",
@@ -442,7 +454,7 @@ check("同步：会话反向关联", bool(prod) and conv_sync and conv_sync["pro
 check("同步：容忍非本人商品（NOT_AUTH 计入跳过）",
       s1["created"] >= 1 and any(e["item_id"] != "9001" for e in s1["errors"]), str(s1))
 cc.close()
-s2 = app.sync_products(fetch_detail=fake_fetch, download_image=fake_dl)
+s2 = app.sync_products(fetch_detail=fake_fetch, download_image=fake_dl, fetch_list=list_empty)
 cc = app.db()
 prod2 = cc.execute("SELECT * FROM products WHERE xianyu_item_id='9001'").fetchone()
 imgs2 = cc.execute("SELECT COUNT(*) FROM product_images WHERE product_id=?",
@@ -450,6 +462,65 @@ imgs2 = cc.execute("SELECT COUNT(*) FROM product_images WHERE product_id=?",
 cc.close()
 check("同步：幂等（二次运行只更新、不新建、不重复图）",
       s2["created"] == 0 and s2["updated"] >= 1 and imgs2 == 1, str((s2["created"], s2["updated"], imgs2)))
+
+# 列表驱动：详情接口失败（NOT_AUTH）但商品在列表里 → 用列表字段兜底建品
+def fake_list(cookie, **kw):
+    return {"ok": True, "has_more": False, "cookies": cookie, "items": [
+        {"item_id": "8001", "title": "列表商品A", "price_text": "9.90~19.90", "price_min": 9.9,
+         "image_url": "", "item_status": "1", "status_desc": "售出", "quantity": 0,
+         "skus": [{"price": "9.90", "quantity": 3, "specs": "面额:小额"}]},
+        {"item_id": "9001", "title": "Apple礼品卡【日区】", "price_text": "55.00~465.00",
+         "price_min": 55.0, "image_url": "", "item_status": "0", "status_desc": "在卖",
+         "quantity": 966, "skus": []}]}
+det_calls = []
+def counting_fetch(cookie, item_id):
+    det_calls.append(item_id)
+    return fake_fetch(cookie, item_id)
+s3 = app.sync_products(fetch_detail=counting_fetch, download_image=fake_dl, fetch_list=fake_list)
+cc = app.db()
+prodA = cc.execute("SELECT * FROM products WHERE xianyu_item_id='8001'").fetchone()
+check("同步：列表兜底建品（NOT_AUTH 商品用列表字段：标题/最低价/售出/SKU入描述）",
+      prodA and prodA["name"] == "列表商品A" and prodA["sell_price"] == 9.9
+      and prodA["status"] == "sold" and "规格与库存" in (prodA["description"] or "")
+      and "面额:小额 ¥9.90（库存 3）" in (prodA["description"] or ""), str(prodA and dict(prodA)))
+cc.close()
+check("同步：7天内不重复拉详情（已富化的 9001 不再调 editdetail）",
+      "9001" not in det_calls, str(det_calls[:8]))
+s4 = app.sync_products(fetch_detail=counting_fetch, download_image=fake_dl, fetch_list=fake_list)
+cc = app.db()
+prodA2 = cc.execute("SELECT * FROM products WHERE sku='8001'").fetchone()
+cc.close()
+check("同步：二次运行不新建、状态跟随平台",
+      s4["created"] == 0 and prodA2 and prodA2["status"] == "sold")
+
+def two_page_list(cookie, **kw):
+    if kw.get("page_no", 1) == 1:
+        return {"ok": True, "has_more": True, "cookies": cookie,
+                "items": [{"item_id": "P1", "title": "第一页商品", "price_text": "10.00",
+                           "price_min": 10.0, "image_url": "", "item_status": "0",
+                           "status_desc": "在卖", "quantity": 1, "skus": []}]}
+    return {"ok": True, "has_more": False, "cookies": cookie,
+            "items": [{"item_id": "P2", "title": "第二页商品", "price_text": "20.00",
+                       "price_min": 20.0, "image_url": "", "item_status": "1",
+                       "status_desc": "售出", "quantity": 0, "skus": []}]}
+s5 = app.sync_products(fetch_detail=fake_fetch, download_image=fake_dl, fetch_list=two_page_list)
+cc = app.db()
+p1 = cc.execute("SELECT * FROM products WHERE sku='P1'").fetchone()
+p2 = cc.execute("SELECT * FROM products WHERE sku='P2'").fetchone()
+cc.close()
+check("同步：列表翻页合并（两页都建品、状态各自跟随）",
+      bool(p1) and p1["status"] == "available" and bool(p2) and p2["status"] == "sold",
+      str((bool(p1), bool(p2))))
+flaky_n = {"n": 0}
+def flaky_list(cookie, **kw):
+    flaky_n["n"] += 1
+    if flaky_n["n"] == 1:
+        return {"ok": False, "items": [], "has_more": False,
+                "error": "FAIL_SYS_USER_VALIDATE", "cookies": cookie}
+    return {"ok": True, "items": [], "has_more": False, "error": "", "cookies": cookie}
+s6 = app.sync_products(fetch_detail=fake_fetch, download_image=fake_dl, fetch_list=flaky_list)
+check("同步：列表页失败自动重试一次", flaky_n["n"] == 2 and s6["list_error"] == "",
+      str((flaky_n["n"], s6.get("list_error"))))
 
 check("引擎：AI 决策宽容解析",
       app.parse_decision('```json\n{"action":"reply","reply":"在的","reason":""}\n```')["reply"] == "在的" and
