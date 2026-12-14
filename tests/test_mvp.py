@@ -284,6 +284,11 @@ s, r = jreq("GET", "/api/logs")
 check("操作日志有记录", s == 200 and len(r["data"]) >= 5)
 s, r = jreq("GET", "/api/nope")
 check("未知接口 404", s == 404)
+_h = lambda pw: {"Authorization": "Basic " + base64.b64encode(("any:" + pw).encode()).decode()}
+check("Basic auth 校验（JCD_PASSWORD 机制）",
+      app.basic_auth_ok(_h("secret"), "secret") and app.basic_auth_ok(_h("s3cr:t"), "s3cr:t")
+      and not app.basic_auth_ok(_h("bad"), "secret") and not app.basic_auth_ok({}, "secret")
+      and not app.basic_auth_ok(_h("x"), ""), "auth helper")
 
 # 备份/恢复
 s, raw = req("GET", "/api/system/backup")

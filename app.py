@@ -13,11 +13,14 @@ V0.1（照片交付管理）→ V0.2（AI 自动回复）：
   购买价/内部备注绝不外发）。
 - 订单/交付（ZIP）流程移除；订单数据表保留在旧库中不再使用。
 """
+import base64
 import hashlib
+import hmac
 import io
 import json
 import os
 import re
+import socket
 import sqlite3
 import sys
 import threading
@@ -39,6 +42,8 @@ PRODUCTS_DIR = DATA / "products"
 BACKUPS_DIR = DATA / "backups"
 MAX_IMAGE = int(os.environ.get("JCD_MAX_IMAGE_MB", "15")) * 1024 * 1024
 JST = timezone(timedelta(hours=9))
+# 可选访问密码（JCD_PASSWORD）：设置后所有请求需 Basic auth；留空 = 无密码
+ACCESS_PASSWORD = os.environ.get("JCD_PASSWORD", "").strip()
 IMAGE_TYPES = {"front", "back", "detail", "other", "receipt"}
 CATEGORIES = {"宝可梦", "游戏王", "明星卡", "球星卡", "礼品卡", "代下单", "其他"}
 
@@ -325,6 +330,34 @@ def faq_strong(rows, message, min_score=2):
     best = [r for r in rows if score(r) >= min_score]
     best.sort(key=score, reverse=True)
     return best[0] if best else None
+
+
+def basic_auth_ok(headers, password):
+    """Basic auth 校验：取 Authorization: Basic base64(user:pass) 的密码部分比对。"""
+    auth = (headers or {}).get("Authorization", "") or ""
+    if not auth.startswith("Basic "):
+        return False
+    try:
+        decoded = base64.b64decode(auth[6:].strip()).decode("utf-8")
+    except Exception:
+        return False
+    _, _, pw = decoded.partition(":")
+    return bool(password) and hmac.compare_digest(pw, password)
+
+
+def lan_ip():
+    """尽力探测本机局域网 IP（UDP connect 不发流量，只查路由）。"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except Exception:
+            return "127.0.0.1"
 
 
 def parse_decision(raw):
@@ -1266,6 +1299,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self): self.route("DELETE")
 
     def route(self, method):
+        if ACCESS_PASSWORD and not basic_auth_ok(self.headers, ACCESS_PASSWORD):
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="Japan Card"')  # 头必须 latin-1，realm 用 ASCII
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         parsed = urlparse(self.path)
         path, qs = parsed.path, {k: v[0] for k, v in parse_qs(parsed.query).items()}
         try:
@@ -1758,9 +1797,13 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     init_db()
     port = int(os.environ.get("JCD_PORT", "8765"))
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)  # 默认只监听本机
-    print(f"Japan Card · 闲鱼 AI 客服 已启动：http://127.0.0.1:{port}  （Ctrl+C 停止）")
-    print(f"数据目录：{DATA}")
+    host = os.environ.get("JCD_HOST", "0.0.0.0").strip() or "0.0.0.0"
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"Japan Card · 闲鱼 AI 客服 已启动：http://127.0.0.1:{port}  （Ctrl+C 停止）", flush=True)
+    if host in ("0.0.0.0", "::"):
+        print(f"局域网访问：http://{lan_ip()}:{port}"
+              + ("（密码保护）" if ACCESS_PASSWORD else "（无密码，同网段 anyone 可开）"), flush=True)
+    print(f"数据目录：{DATA}", flush=True)
     SERVICE.start()
     try:
         server.serve_forever()
